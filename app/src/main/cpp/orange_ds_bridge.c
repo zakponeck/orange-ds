@@ -414,6 +414,14 @@ Java_com_zakponeck_orangeds_Native_setOption(JNIEnv* env, jclass clazz, jstring 
     (*env)->ReleaseStringUTFChars(env, value, v);
 }
 
+JNIEXPORT jint JNICALL
+Java_com_zakponeck_orangeds_Native_serializeSize(JNIEnv* env, jclass clazz) {
+    (void)env; (void)clazz;
+    if (!R.serialize_size) return 0;
+    size_t size = R.serialize_size();
+    return size > 0x7fffffff ? 0 : (jint)size;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_zakponeck_orangeds_Native_serializeState(JNIEnv* env, jclass clazz) {
     (void)clazz;

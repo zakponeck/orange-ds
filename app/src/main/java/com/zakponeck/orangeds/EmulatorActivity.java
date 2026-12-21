@@ -36,7 +36,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.1: pantallas movibles/redimensionables y audio más suave en bajones.
+// Orange DS v1.2: estado automático seguro (sin pantalla blanca ni letras raras al volver).
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
     static final int B = 0, Y = 1, SELECT = 2, START = 3, UP = 4, DOWN = 5, LEFT = 6, RIGHT = 7,
@@ -78,6 +78,11 @@ public class EmulatorActivity extends Activity {
     private volatile boolean autoState = true;
     private volatile boolean editMode = false;
     private volatile boolean screenEditMode = false;
+    // El núcleo solo se descarga tras esperar al hilo que guarda el estado:
+    // antes serialize() y unload/deinit podían correr a la vez al salir y
+    // el .autostate quedaba corrupto (pantalla blanca/letras raras al volver).
+    private volatile boolean coreAlive = false;
+    private volatile Thread lastSaveThread = null;
     // Posición/tamaño de las pantallas, guardados por orientación.
     private float screenOffX = 0f, screenOffY = 0f, screenScale = 1f;
     private final Object emuLock = new Object();
@@ -115,7 +120,7 @@ public class EmulatorActivity extends Activity {
         ctrlScale = prefs.getInt("ctrl_scale", 1);
         ctrlAlpha = prefs.getFloat("ctrl_alpha", 1f);
         loadScreenLayout();
-        for (Bitmap b : bitmaps) b.setHasAlpha(false);
+        for (Bitmap b : bitmaps) { b.setHasAlpha(false); b.eraseColor(Color.rgb(16, 10, 6)); }
 
         romPath = getIntent().getStringExtra("rom");
         File rom = new File(romPath);
@@ -369,33 +374,120 @@ public class EmulatorActivity extends Activity {
         return new File(dir, romName.replaceAll("(?i)\\.nds$", "") + suffix);
     }
 
-    private void saveState(String suffix, String label) {
-        new Thread(() -> {
-            String msg;
+    // Formato del estado automático v1.2: cabecera "ORANGEDS1" + longitud +
+    // CRC32 + datos. Así un archivo corrupto/truncado se detecta y se
+    // descarta en vez de cargarse y dejar pantalla blanca o letras raras.
+    private static final byte[] AUTO_MAGIC = {'O', 'R', 'A', 'N', 'G', 'E', 'D', 'S', '1'};
+
+    private byte[] wrapAutoState(byte[] data) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(data);
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(AUTO_MAGIC.length + 8 + 8 + data.length);
+        buf.put(AUTO_MAGIC);
+        buf.putLong(data.length);
+        buf.putLong(crc.getValue());
+        buf.put(data);
+        return buf.array();
+    }
+
+    private Thread saveState(String suffix, String label) {
+        final Thread prev = lastSaveThread;
+        Thread t = new Thread(() -> {
+            if (prev != null && prev != Thread.currentThread()) {
+                try { prev.join(); } catch (InterruptedException ignored) {}
+            }
+            String msg = null;
             synchronized (emuLock) {
                 try {
+                    if (!coreAlive) throw new Exception("núcleo descargado");
                     byte[] data = Native.serializeState();
                     if (data == null || data.length == 0) throw new Exception("sin datos");
+                    byte[] out = ".autostate".equals(suffix) ? wrapAutoState(data) : data;
                     File tmp = new File(stateFile(suffix).getAbsolutePath() + ".tmp");
-                    try (FileOutputStream os = new FileOutputStream(tmp)) { os.write(data); }
+                    try (FileOutputStream os = new FileOutputStream(tmp)) { os.write(out); }
                     if (!tmp.renameTo(stateFile(suffix))) throw new Exception("no se pudo guardar");
-                    msg = label + " guardado (" + (data.length / 1024 / 1024) + " MB)";
-                } catch (Exception ex) { msg = "No se pudo guardar el estado"; }
+                    if (label != null)
+                        msg = label + " guardado (" + (data.length / 1024 / 1024) + " MB)";
+                } catch (Exception ex) {
+                    if (label != null) msg = "No se pudo guardar el estado";
+                }
             }
-            final String m = msg;
-            runOnUiThread(() -> toast(m));
-        }, "save-state").start();
+            if (msg != null) {
+                final String m = msg;
+                runOnUiThread(() -> toast(m));
+            }
+        }, "save-state");
+        lastSaveThread = t;
+        t.start();
+        return t;
+    }
+
+    private byte[] readAll(File f) throws Exception {
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] data = new byte[(int) f.length()];
+            int off = 0, n;
+            while ((n = in.read(data, off, data.length - off)) > 0) off += n;
+            if (off != data.length) throw new Exception("lectura incompleta");
+            return data;
+        }
     }
 
     private boolean loadStateFile(File f) {
         if (!f.exists()) return false;
         synchronized (emuLock) {
-            try (FileInputStream in = new FileInputStream(f)) {
-                byte[] data = new byte[(int) f.length()];
-                int off = 0, n;
-                while ((n = in.read(data, off, data.length - off)) > 0) off += n;
+            try {
+                if (!coreAlive) return false;
+                byte[] data = readAll(f);
+                int expected = Native.serializeSize();
+                if (expected > 0 && data.length != expected) return false;
                 return Native.unserializeState(data);
             } catch (Exception e) { return false; }
+        }
+    }
+
+    // Carga el estado automático solo si trae cabecera y CRC válidos. El de
+    // v1.0/v1.1 (sin cabecera) pudo quedar corrupto por la carrera al salir:
+    // se aparta como .bak y se entra con la partida .sav, sin pantalla blanca.
+    // Devuelve: 1 cargado, 0 no había, -1 descartado por incompatible/corrupto.
+    private int loadAutoState() {
+        File f = stateFile(".autostate");
+        if (!f.exists()) return 0;
+        synchronized (emuLock) {
+            try {
+                if (!coreAlive) return 0;
+                byte[] raw = readAll(f);
+                int head = AUTO_MAGIC.length + 16;
+                boolean magic = raw.length > head;
+                if (magic) {
+                    for (int i = 0; i < AUTO_MAGIC.length; i++)
+                        if (raw[i] != AUTO_MAGIC[i]) { magic = false; break; }
+                }
+                if (!magic) {
+                    File bak = new File(f.getAbsolutePath() + ".bak");
+                    if (bak.exists()) bak.delete();
+                    f.renameTo(bak);
+                    return -1;
+                }
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(raw);
+                buf.position(AUTO_MAGIC.length);
+                long len = buf.getLong();
+                long crcExpected = buf.getLong();
+                if (len <= 0 || len != raw.length - head) { f.delete(); return -1; }
+                byte[] data = new byte[(int) len];
+                buf.get(data);
+                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                crc.update(data);
+                int expected = Native.serializeSize();
+                if (crc.getValue() != crcExpected
+                        || (expected > 0 && data.length != expected)) {
+                    f.delete();
+                    return -1;
+                }
+                if (!Native.unserializeState(data)) { f.delete(); return -1; }
+                return 1;
+            } catch (Exception e) {
+                return -1;
+            }
         }
     }
 
@@ -436,6 +528,7 @@ public class EmulatorActivity extends Activity {
             Native.unload();
             finish(); return;
         }
+        coreAlive = true;
         inputRate = Native.getSampleRate();
         if (inputRate <= 0) inputRate = 32768;
         coreFps = Native.getFps();
@@ -450,8 +543,26 @@ public class EmulatorActivity extends Activity {
             } catch (Exception ignored) {}
         }
 
-        if (autoState && loadStateFile(stateFile(".autostate")))
-            toast("Estado automático cargado: sigues donde ibas");
+        // Correr unos frames antes de cargar el estado: el núcleo queda
+        // inicializado y ya hay imagen, en vez de cargar sobre un núcleo
+        // recién abierto (eso dejaba pantalla blanca/letras raras).
+        synchronized (emuLock) {
+            for (int i = 0; i < 3; i++) Native.runFrame();
+        }
+        if (autoState) {
+            int r = loadAutoState();
+            if (r == 1) toast("Estado automático cargado: sigues donde ibas");
+            else if (r == -1) toast("Estado automático anterior dañado descartado: "
+                    + "entras con tu partida guardada");
+        }
+        synchronized (emuLock) {
+            Native.runFrame();
+            int wh = Native.copyFrameToBitmap(bitmaps[frontBitmap]);
+            int w = wh & 0xFFFF, h = (wh >> 16) & 0xFFFF;
+            if (w > 0 && h > 0) { frameW = w; frameH = h; }
+        }
+        short[] discard = new short[8192];
+        while (Native.drainAudio(discard) > 0) { /* descartar audio de arranque */ }
 
         int minBuf = AudioTrack.getMinBufferSize(OUTPUT_RATE, AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT);
@@ -904,7 +1015,8 @@ public class EmulatorActivity extends Activity {
         super.onPause();
         paused = true;
         saveRam();
-        if (autoState && running) saveState(".autostate", "Estado automático");
+        // Sin toast: el aviso tapaba los controles al volver.
+        if (autoState && running && coreAlive) saveState(".autostate", null);
     }
 
     @Override protected void onResume() {
@@ -920,8 +1032,21 @@ public class EmulatorActivity extends Activity {
             emuThread.interrupt();
             try { emuThread.join(3000); } catch (InterruptedException ignored) {}
         }
-        saveRam();
-        if (emuThread == null || !emuThread.isAlive()) Native.unload();
+        // Esperar a que termine de guardar el estado ANTES de descargar el
+        // núcleo: serialize() concurrente con unload/deinit corrompía el
+        // .autostate y al volver salía pantalla blanca/letras raras.
+        Thread save = lastSaveThread;
+        if (save != null) {
+            try { save.join(5000); } catch (InterruptedException ignored) {}
+        }
+        synchronized (emuLock) {
+            saveRam();
+            if ((emuThread == null || !emuThread.isAlive())
+                    && (save == null || !save.isAlive())) {
+                coreAlive = false;
+                Native.unload();
+            }
+        }
         if (audio != null) {
             try { audio.stop(); } catch (Exception ignored) {}
             audio.release();

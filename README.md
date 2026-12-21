@@ -1,10 +1,15 @@
 # Orange DS
 
 Emulador de Nintendo DS para el realme C75 de Brandon, estilo Orange GBA.
-La v1.1 agrega pantallas movibles/redimensionables y audio más suave en
-bajones, sobre la v1.0 completa (biblioteca con portadas, estados,
-controles movibles y ajustes por juego) y el rendimiento ya probado
-(Mario Kart DS a ~60 FPS en el C75, con frameskip automático en bajones).
+La v1.2 corrige la pantalla blanca/letras raras al volver con el estado
+automático: el guardado ya no corre a la vez que la descarga del núcleo
+al salir, el estado lleva cabecera y CRC (si está dañado se descarta y se
+entra con la partida `.sav`) y el estado anterior de v1.0/v1.1 se aparta
+como `.bak`. Sobre la v1.1 (pantallas movibles/redimensionables y audio
+más suave en bajones) y la v1.0 completa (biblioteca con portadas,
+estados, controles movibles y ajustes por juego), con el rendimiento ya
+probado (Mario Kart DS a ~60 FPS en el C75, frameskip automático en
+bajones).
 
 ## Qué trae
 

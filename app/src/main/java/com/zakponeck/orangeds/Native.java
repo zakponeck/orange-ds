@@ -23,6 +23,7 @@ public final class Native {
     public static native void setSaveRam(byte[] data);
     public static native void unload();
     public static native void setOption(String key, String value);
+    public static native int serializeSize();
     public static native byte[] serializeState();
     public static native boolean unserializeState(byte[] data);
 }
