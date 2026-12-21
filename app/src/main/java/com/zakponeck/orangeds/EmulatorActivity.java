@@ -36,8 +36,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.4: pulido de estabilidad, audio, guardado .sav y controles
-// (sobre las pantallas por separado de v1.3 y el estado seguro de v1.2).
+// Orange DS v1.5: audio claro (volumen real, presencia en agudos y tono
+// estable en bajones) sobre el pulido de v1.4 y pantallas de v1.3.
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
     static final int B = 0, Y = 1, SELECT = 2, START = 3, UP = 4, DOWN = 5, LEFT = 6, RIGHT = 7,
@@ -71,6 +71,7 @@ public class EmulatorActivity extends Activity {
     private volatile int profile;        // 0 rendimiento, 1 equilibrado, 2 calidad
     private volatile int frameskipMode;  // -1 automático, 0 sin saltos, 1..3 fijo
     private volatile boolean audioOn;
+    private volatile float audioVolume = 1f; // 0.7..1.3, visible en ajustes
     private volatile boolean smooth;
     private volatile boolean showFps;
     private String gamePrefix = "";
@@ -114,6 +115,8 @@ public class EmulatorActivity extends Activity {
     // se conserva y se reintenta, en vez de perder un trozo y hacer clic.
     private final short[] pendingOut = new short[32768];
     private int pendingOutFrames = 0;
+    // Presencia: paso bajo por canal para realzar agudos sin aspereza.
+    private double presenceLpL = 0, presenceLpR = 0;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -125,6 +128,9 @@ public class EmulatorActivity extends Activity {
         profile = prefs.getInt(gamePrefix + "profile", prefs.getInt("profile", 0));
         frameskipMode = prefs.getInt(gamePrefix + "frameskip", prefs.getInt("frameskip", -1));
         audioOn = prefs.getBoolean(gamePrefix + "audio", prefs.getBoolean("audio", true));
+        audioVolume = prefs.getFloat(gamePrefix + "audio_volume",
+                prefs.getFloat("audio_volume", 1f));
+        if (!(audioVolume >= 0.5f && audioVolume <= 1.5f)) audioVolume = 1f;
         smooth = prefs.getBoolean(gamePrefix + "smooth", prefs.getBoolean("smooth", false));
         showFps = prefs.getBoolean("show_fps", true);
         layoutMode = prefs.getInt(gamePrefix + "layout", 0);
@@ -821,6 +827,8 @@ public class EmulatorActivity extends Activity {
         pendingOutFrames = 0;
         resamplePos = 0;
         smoothedRatio = -1;
+        presenceLpL = 0;
+        presenceLpR = 0;
         if (audio != null) {
             try {
                 audio.pause();
@@ -901,17 +909,13 @@ public class EmulatorActivity extends Activity {
         // continuo en vez de quedarse sin datos y distorsionar con huecos.
         double base = (double) inputRate / OUTPUT_RATE;
         double target = 4800.0;
-        // Zona muerta cerca de la meta: sin ella el tono se modulaba todo
-        // el tiempo persiguiendo variaciones mínimas de la cola.
-        double factor = (queued > target * 0.85 && queued < target * 1.15)
-                ? 1.0
-                : Math.max(0.82, Math.min(1.08, queued / target));
+        // Corrección continua y proporcional a la cola, como en v1.3 (la
+        // que sonaba bien en el teléfono): la zona muerta y el retorno
+        // lento de v1.4 dejaban el tono estirado/apagado tras cada bajón.
+        double factor = Math.max(0.84, Math.min(1.06, queued / target));
         double desired = base * factor;
         if (smoothedRatio < 0) smoothedRatio = desired;
-        // Reacción rápida al estirar (bajón: urge no quedarse sin datos) y
-        // lenta al volver (evita vaivenes de tono al recuperarse).
-        double alpha = desired < smoothedRatio ? 0.25 : 0.04;
-        smoothedRatio += (desired - smoothedRatio) * alpha;
+        smoothedRatio += (desired - smoothedRatio) * 0.08;
         double ratio = smoothedRatio;
 
         int outFrames = 0;
@@ -923,12 +927,18 @@ public class EmulatorActivity extends Activity {
             // Interpolación cúbica Catmull-Rom: menos aspereza que la lineal
             // al pasar 32768->48000 Hz, con costo despreciable a este ritmo.
             int im = Math.max(0, i - 1);
-            out[outFrames * 2] = limit(cubic(
-                    pendingAudio[im * 2], pendingAudio[i * 2],
-                    pendingAudio[i * 2 + 2], pendingAudio[i * 2 + 4], frac) * 0.78);
-            out[outFrames * 2 + 1] = limit(cubic(
-                    pendingAudio[im * 2 + 1], pendingAudio[i * 2 + 1],
-                    pendingAudio[i * 2 + 3], pendingAudio[i * 2 + 5], frac) * 0.78);
+            double vol = audioVolume;
+            double rawL = cubic(pendingAudio[im * 2], pendingAudio[i * 2],
+                    pendingAudio[i * 2 + 2], pendingAudio[i * 2 + 4], frac);
+            double rawR = cubic(pendingAudio[im * 2 + 1], pendingAudio[i * 2 + 1],
+                    pendingAudio[i * 2 + 3], pendingAudio[i * 2 + 5], frac);
+            // Presencia suave (+~2 dB en agudos, casi nada en graves): el
+            // DS entrega 32 kHz y sin esto se oye apagado/tapado. Antes
+            // además todo iba atenuado a 0.78 fijo, o sea volumen bajo.
+            presenceLpL += 0.37 * (rawL - presenceLpL);
+            presenceLpR += 0.37 * (rawR - presenceLpR);
+            out[outFrames * 2] = limit((rawL + 0.35 * (rawL - presenceLpL)) * vol);
+            out[outFrames * 2 + 1] = limit((rawR + 0.35 * (rawR - presenceLpR)) * vol);
             outFrames++;
             resamplePos += ratio;
         }
@@ -979,8 +989,10 @@ public class EmulatorActivity extends Activity {
     }
 
     private short limit(double v) {
-        if (v > 24000) v = 24000 + (v - 24000) * 0.18;
-        else if (v < -24000) v = -24000 + (v + 24000) * 0.18;
+        // Rodilla alta: solo suaviza picos casi a fondo de escala. La
+        // anterior (24000) comprimía todo y dejaba el techo en ~74%.
+        if (v > 30000) v = 30000 + (v - 30000) * 0.25;
+        else if (v < -30000) v = -30000 + (v + 30000) * 0.25;
         if (v > 32767) v = 32767;
         else if (v < -32768) v = -32768;
         return (short) v;
@@ -1027,6 +1039,7 @@ public class EmulatorActivity extends Activity {
         Button profileBtn = new Button(this);
         Button skipBtn = new Button(this);
         Button audioBtn = new Button(this);
+        Button volumeBtn = new Button(this);
         Button smoothBtn = new Button(this);
         Button fpsBtn = new Button(this);
         Button resetBtn = new Button(this);
@@ -1056,7 +1069,7 @@ public class EmulatorActivity extends Activity {
         coverBtn.setText("🖼 Usar esta pantalla como portada");
         resetBtn.setText("Reiniciar juego");
         exitBtn.setText("Salir");
-        for (Button b : new Button[]{profileBtn, skipBtn, audioBtn, smoothBtn,
+        for (Button b : new Button[]{profileBtn, skipBtn, audioBtn, volumeBtn, smoothBtn,
                 fpsBtn, resetBtn, exitBtn, saveStateBtn, loadStateBtn,
                 autoStateBtn, speedBtn, layoutBtn, moveBtn, sizeBtn, alphaBtn,
                 resetCtrlBtn, coverBtn, moveTopBtn, moveBottomBtn, topSizeBtn,
@@ -1069,6 +1082,7 @@ public class EmulatorActivity extends Activity {
             skipBtn.setText("Frameskip: " + (frameskipMode < 0
                     ? "Automático" : frameskipMode == 0 ? "Sin saltos" : String.valueOf(frameskipMode)));
             audioBtn.setText("Audio: " + (audioOn ? "Activado" : "Silencio"));
+            volumeBtn.setText("🔊 Volumen: " + Math.round(audioVolume * 100) + "%");
             smoothBtn.setText("Pantalla: " + (smooth ? "Suave" : "Píxel nítido"));
             fpsBtn.setText("Contador FPS: " + (showFps ? "Visible" : "Oculto"));
             autoStateBtn.setText("Estado automático al salir/volver: " + (autoState ? "Sí" : "No"));
@@ -1096,6 +1110,15 @@ public class EmulatorActivity extends Activity {
         audioBtn.setOnClickListener(v -> {
             audioOn = !audioOn;
             prefs.edit().putBoolean(gamePrefix + "audio", audioOn).apply();
+            refresh.run();
+        });
+        volumeBtn.setOnClickListener(v -> {
+            float[] vols = {0.7f, 0.85f, 1f, 1.15f, 1.3f};
+            int next = 0;
+            for (int i = 0; i < vols.length; i++)
+                if (audioVolume >= vols[i] - 0.01f) next = (i + 1) % vols.length;
+            audioVolume = vols[next];
+            prefs.edit().putFloat(gamePrefix + "audio_volume", audioVolume).apply();
             refresh.run();
         });
         smoothBtn.setOnClickListener(v -> {
@@ -1177,6 +1200,7 @@ public class EmulatorActivity extends Activity {
         box.addView(profileBtn);
         box.addView(skipBtn);
         box.addView(audioBtn);
+        box.addView(volumeBtn);
         box.addView(smoothBtn);
         box.addView(fpsBtn);
         box.addView(coverBtn);

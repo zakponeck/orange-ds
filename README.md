@@ -1,15 +1,19 @@
 # Orange DS
 
 Emulador de Nintendo DS para el realme C75 de Brandon, estilo Orange GBA.
-La v1.4 es pulido de estabilidad y rendimiento: partida `.sav` atómica con
-respaldo periódico si cambió, audio cúbico con corrección más fina en
-bajones y sin trozos viejos al pausar/cambiar velocidad, frameskip
+La v1.5 corrige el audio apagado: volumen real 100% por defecto (antes
+todo iba atenuado a 78% con el techo comprimido a ~74%), presencia suave
+en agudos, limitador solo para picos y corrección de tono continua como
+en v1.3, con opción visible 🔊 Volumen 70–130% en ⚙. Sobre la v1.4,
+pulido de estabilidad y rendimiento: partida `.sav` atómica con
+respaldo periódico si cambió, audio cúbico sin trozos viejos al
+pausar/cambiar velocidad, frameskip
 automático por costo sostenido (un pico suelto ya no salta), botones que
 no quedan pegados ni fuera de pantalla, stylus que se sujeta en el borde,
 pellizco de pantallas sin salto al soltar un dedo, biblioteca con portadas
 cacheadas/acotadas y columnas según ancho, importación atómica que no deja
 ROMs a medias ni pisa duplicadas del mismo .zip/.rar, y ajustes agrupados
-por secciones. Instala encima de v1.3 conservando partidas, estados y
+por secciones. Instala encima de v1.4 conservando partidas, estados y
 preferencias. Sobre la v1.3, que mueve las pantallas superior e inferior
 **por separado**, cada
 una con su propio tamaño (40–180%): en ⚙ hay «Mover pantalla superior»
@@ -43,9 +47,11 @@ rendimiento ya probado (Mario Kart DS a ~60 FPS en el C75, bajones a
 - **Ajustes por juego**: perfil Rendimiento/Equilibrado/Calidad, frameskip
   automático o fijo (0–3), pantallas arriba/abajo o abajo/arriba, audio y
   filtro de pantalla; velocidad x1/x2 y contador de FPS visible.
-- Audio remuestreado correctamente de 32768 Hz a 48000 Hz, con corrección
-  continua suavizada según la cola (estira en bajones para no distorsionar
-  con huecos) y reintento de escrituras parciales; pantalla
+- Audio remuestreado correctamente de 32768 Hz a 48000 Hz (cúbico), con
+  volumen real y opción 🔊 Volumen 70–130% en ⚙, presencia suave en
+  agudos para que no se oiga apagado, corrección continua según la cola
+  (estira en bajones para no distorsionar con huecos) y reintento de
+  escrituras parciales; pantalla
   inferior táctil, guardado `.sav`.
 - Sin juegos ni archivos de Nintendo incluidos: agrega tu ROM `.nds`, o un
   `.zip`/`.rar` (RAR4 y RAR5, sin contraseña) que la contenga; se
