@@ -36,7 +36,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.5: audio claro (volumen real, presencia en agudos y tono
+// Orange DS v1.6: pulido de biblioteca/accesibilidad; audio claro de v1.5 (volumen real, presencia en agudos y tono
 // estable en bajones) sobre el pulido de v1.4 y pantallas de v1.3.
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
@@ -170,6 +170,7 @@ public class EmulatorActivity extends Activity {
         View spacer = new View(this);
         top.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
         Button menu = plainBtn("⚙", 52, 42);
+        menu.setContentDescription("Abrir ajustes del juego");
         menu.setTag("menu"); clusters.put("menu", menu);
         menu.setOnClickListener(v -> {
             if (editMode || screenEditMode) finishEdit(); else showSettings();
@@ -278,6 +279,7 @@ public class EmulatorActivity extends Activity {
     private Button plainBtn(String label, int wDp, int hDp) {
         Button b = new Button(this);
         b.setText(label);
+        b.setContentDescription(label);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
         b.setTextSize(label.length() > 2 ? 12 : 15);

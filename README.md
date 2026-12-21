@@ -1,7 +1,7 @@
 # Orange DS
 
 Emulador de Nintendo DS para el realme C75 de Brandon, estilo Orange GBA.
-La v1.5 corrige el audio apagado: volumen real 100% por defecto (antes
+La v1.6 pule la biblioteca: título correcto, buscador sin acentos y por palabras en cualquier orden con botón ✕ para borrar, conteo de resultados, portadas decodificadas en segundo plano para que abrir/buscar no congele la interfaz y descripciones de accesibilidad en tarjetas y controles. Conserva el audio de v1.5, que corrige el audio apagado: volumen real 100% por defecto (antes
 todo iba atenuado a 78% con el techo comprimido a ~74%), presencia suave
 en agudos, limitador solo para picos y corrección de tono continua como
 en v1.3, con opción visible 🔊 Volumen 70–130% en ⚙. Sobre la v1.4,

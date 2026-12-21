@@ -41,14 +41,18 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.text.Normalizer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-// Orange DS v1.4: biblioteca con portadas, favoritos, recientes, búsqueda
+// Orange DS v1.6: biblioteca pulida (buscador sin acentos, portadas en segundo plano) con portadas, favoritos, recientes, búsqueda
 // y ajustes por juego. Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md).
 public class MainActivity extends Activity {
     private GridLayout grid;
     private TextView countLabel;
+    private Button clearSearchButton;
     private File romsDir, coversDir;
     private SharedPreferences prefs;
     private String query = "";
@@ -60,6 +64,7 @@ public class MainActivity extends Activity {
     // ni relee el banner de cada ROM en el hilo de la interfaz.
     private final android.util.LruCache<String, Bitmap> coverCache =
             new android.util.LruCache<>(24);
+    private final ExecutorService coverExecutor = Executors.newFixedThreadPool(2);
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -74,7 +79,7 @@ public class MainActivity extends Activity {
         root.setPadding(dp(16), dp(20), dp(16), dp(12));
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS  v1.4");
+        title.setText("🍊 Orange DS  v1.6");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -100,12 +105,30 @@ public class MainActivity extends Activity {
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {
-                query = s.toString().toLowerCase(Locale.ROOT).trim();
+                query = normalize(s.toString()).trim();
+                if (clearSearchButton != null)
+                    clearSearchButton.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
                 refresh();
             }
             public void afterTextChanged(Editable s) {}
         });
-        root.addView(search);
+        search.setContentDescription("Buscar juego en la biblioteca");
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchRow.addView(search, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        clearSearchButton = new Button(this);
+        Button clearSearch = clearSearchButton;
+        clearSearch.setText("✕");
+        clearSearch.setContentDescription("Borrar búsqueda");
+        clearSearch.setVisibility(View.GONE);
+        styleMainButton(clearSearch);
+        clearSearch.setOnClickListener(v -> search.setText(""));
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        clearLp.setMargins(dp(8), 0, 0, 0);
+        searchRow.addView(clearSearch, clearLp);
+        root.addView(searchRow);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -156,6 +179,11 @@ public class MainActivity extends Activity {
         refresh();
     }
 
+    @Override protected void onDestroy() {
+        coverExecutor.shutdownNow();
+        super.onDestroy();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         if (grid != null) refresh();
@@ -186,14 +214,27 @@ public class MainActivity extends Activity {
         return f.getName().replaceAll("(?i)\\.nds$", "");
     }
 
+    static String normalize(String s) {
+        String n = Normalizer.normalize(s == null ? "" : s, Normalizer.Form.NFD);
+        return n.replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT)
+                .replace('_', ' ').replace('-', ' ');
+    }
+
+    private boolean matchesQuery(File f) {
+        if (query.isEmpty()) return true;
+        String name = normalize(baseNameOf(f));
+        for (String word : query.split("\\s+"))
+            if (!word.isEmpty() && !name.contains(word)) return false;
+        return true;
+    }
+
     private void refresh() {
         grid.removeAllViews();
         File[] files = romsDir.listFiles((d, n) -> n.toLowerCase().endsWith(".nds"));
         if (files == null) files = new File[0];
         List<File> games = new ArrayList<>();
         for (File f : files) {
-            if (query.isEmpty() || f.getName().toLowerCase(Locale.ROOT).contains(query))
-                games.add(f);
+            if (matchesQuery(f)) games.add(f);
         }
         Comparator<File> cmp;
         if (sortMode == 1) cmp = Comparator.comparing(f -> f.getName().toLowerCase(Locale.ROOT));
@@ -212,8 +253,10 @@ public class MainActivity extends Activity {
         };
         games.sort(cmp);
 
-        countLabel.setText(files.length + (files.length == 1 ? " juego" : " juegos")
-                + " · toca para jugar, toque largo para opciones");
+        countLabel.setText(query.isEmpty()
+                ? files.length + (files.length == 1 ? " juego" : " juegos")
+                        + " · toca para jugar, toque largo para opciones"
+                : games.size() + " de " + files.length + " juegos para «" + query + "»");
         if (games.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText(files.length == 0
@@ -249,8 +292,17 @@ public class MainActivity extends Activity {
         cover.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        Bitmap bmp = loadCover(rom);
+        cover.setContentDescription("Portada de " + baseNameOf(rom).replace('_', ' '));
+        String coverKey = coverKey(rom);
+        cover.setTag(coverKey);
+        Bitmap bmp = coverCache.get(coverKey);
         if (bmp != null) cover.setImageBitmap(bmp);
+        else coverExecutor.execute(() -> {
+            Bitmap loaded = loadCover(rom);
+            if (loaded != null) runOnUiThread(() -> {
+                if (coverKey.equals(cover.getTag())) cover.setImageBitmap(loaded);
+            });
+        });
         card.addView(cover);
 
         boolean fav = prefs.getBoolean("fav_" + rom.getName(), false);
@@ -271,6 +323,9 @@ public class MainActivity extends Activity {
         info.setTextSize(11);
         card.addView(info);
 
+        card.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' ')
+                + (fav ? ", favorito" : "") + ". Toque largo para opciones");
+        card.setFocusable(true);
         card.setOnClickListener(v -> play(rom));
         card.setOnLongClickListener(v -> { gameMenu(rom); return true; });
         return card;
@@ -424,11 +479,16 @@ public class MainActivity extends Activity {
     }
 
     /** Portada: imagen elegida > captura del juego > icono interno de la ROM. */
-    private Bitmap loadCover(File rom) {
+    private String coverKey(File rom) {
         File custom = new File(coversDir, baseNameOf(rom) + ".png");
-        String key = rom.getName() + "|" + rom.length() + "|" + rom.lastModified()
+        return rom.getName() + "|" + rom.length() + "|" + rom.lastModified()
                 + "|" + (custom.exists()
                         ? custom.length() + ":" + custom.lastModified() : "-");
+    }
+
+    private Bitmap loadCover(File rom) {
+        File custom = new File(coversDir, baseNameOf(rom) + ".png");
+        String key = coverKey(rom);
         Bitmap cached = coverCache.get(key);
         if (cached != null) return cached;
         Bitmap b = null;
