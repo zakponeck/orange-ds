@@ -36,7 +36,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.0: estados, controles movibles, ajustes por juego y optimización.
+// Orange DS v1.1: pantallas movibles/redimensionables y audio más suave en bajones.
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
     static final int B = 0, Y = 1, SELECT = 2, START = 3, UP = 4, DOWN = 5, LEFT = 6, RIGHT = 7,
@@ -77,6 +77,9 @@ public class EmulatorActivity extends Activity {
     private volatile int speed = 1;
     private volatile boolean autoState = true;
     private volatile boolean editMode = false;
+    private volatile boolean screenEditMode = false;
+    // Posición/tamaño de las pantallas, guardados por orientación.
+    private float screenOffX = 0f, screenOffY = 0f, screenScale = 1f;
     private final Object emuLock = new Object();
     private final java.util.Map<String, View> clusters = new java.util.HashMap<>();
     private int ctrlScale = 1; // 0 chico, 1 mediano, 2 grande
@@ -90,6 +93,11 @@ public class EmulatorActivity extends Activity {
     private int pendingFrames = 0;
     private double resamplePos = 0;
     private long audioFramesWritten = 0;
+    private double smoothedRatio = -1;
+    // Salida no aceptada por AudioTrack (escritura no bloqueante parcial):
+    // se conserva y se reintenta, en vez de perder un trozo y hacer clic.
+    private final short[] pendingOut = new short[32768];
+    private int pendingOutFrames = 0;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -106,6 +114,7 @@ public class EmulatorActivity extends Activity {
         autoState = prefs.getBoolean("autostate", true);
         ctrlScale = prefs.getInt("ctrl_scale", 1);
         ctrlAlpha = prefs.getFloat("ctrl_alpha", 1f);
+        loadScreenLayout();
         for (Bitmap b : bitmaps) b.setHasAlpha(false);
 
         romPath = getIntent().getStringExtra("rom");
@@ -132,7 +141,9 @@ public class EmulatorActivity extends Activity {
         top.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
         Button menu = plainBtn("⚙", 52, 42);
         menu.setTag("menu"); clusters.put("menu", menu);
-        menu.setOnClickListener(v -> { if (editMode) finishEdit(); else showSettings(); });
+        menu.setOnClickListener(v -> {
+            if (editMode || screenEditMode) finishEdit(); else showSettings();
+        });
         top.addView(menu);
         View spacer2 = new View(this);
         top.addView(spacer2, new LinearLayout.LayoutParams(0, 1, 1));
@@ -254,6 +265,7 @@ public class EmulatorActivity extends Activity {
         Button b = plainBtn(label, wDp, hDp);
         b.setFocusable(false);
         b.setOnTouchListener((v, e) -> {
+            if (screenEditMode) return true; // en edición de pantalla los botones no juegan
             if (editMode) return dragCluster(v, e);
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -318,15 +330,38 @@ public class EmulatorActivity extends Activity {
     }
 
     private void finishEdit() {
+        boolean wasScreen = screenEditMode;
         editMode = false;
+        screenEditMode = false;
         paused = false;
-        toast("Controles guardados");
+        if (wasScreen) saveScreenLayout();
+        toast(wasScreen ? "Pantallas guardadas" : "Controles guardados");
+        gameView.postInvalidate();
         hideSystemBars();
+    }
+
+    private void loadScreenLayout() {
+        String o = orientKey();
+        screenOffX = prefs.getFloat("screen_" + o + "_x", 0f);
+        screenOffY = prefs.getFloat("screen_" + o + "_y", 0f);
+        screenScale = prefs.getFloat("screen_" + o + "_scale", 1f);
+        if (screenScale < 0.55f || screenScale > 1.45f) screenScale = 1f;
+    }
+
+    private void saveScreenLayout() {
+        String o = orientKey();
+        prefs.edit()
+                .putFloat("screen_" + o + "_x", screenOffX)
+                .putFloat("screen_" + o + "_y", screenOffY)
+                .putFloat("screen_" + o + "_scale", screenScale)
+                .apply();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
         applyControlLayout();
+        loadScreenLayout();
+        if (gameView != null) gameView.postInvalidate();
     }
 
     private File stateFile(String suffix) {
@@ -428,7 +463,7 @@ public class EmulatorActivity extends Activity {
                         .setSampleRate(OUTPUT_RATE)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(Math.max(minBuf, 32768))
+                .setBufferSizeInBytes(Math.max(minBuf * 2, 65536))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
         audio.play();
@@ -553,8 +588,11 @@ public class EmulatorActivity extends Activity {
         int inFrames = count / 2;
         if (inFrames <= 0) return;
 
+        // Primero reintentar lo que AudioTrack no aceptó antes: perder un
+        // trozo a mitad de bloque producía clics/distorsión leve.
+        flushPendingOut();
         long queued = audioFramesWritten - audio.getPlaybackHeadPosition();
-        if (queued > 14000) return; // cola llena: descartar para no atrasar el sonido
+        if (queued > 16000) return; // cola llena: descartar para no atrasar el sonido
 
         if (pendingFrames + inFrames > pendingAudio.length / 2) {
             pendingFrames = 0;
@@ -563,10 +601,17 @@ public class EmulatorActivity extends Activity {
         System.arraycopy(in, 0, pendingAudio, pendingFrames * 2, inFrames * 2);
         pendingFrames += inFrames;
 
-        double ratio = (double) inputRate / OUTPUT_RATE;
-        if (queued < 1200) ratio *= 0.94;       // estirar un poco si falta audio
-        else if (queued < 2600) ratio *= 0.97;
-        else if (queued > 9000) ratio *= 1.03;  // acortar si sobra
+        // Corrección continua y suavizada según la cola (meta ~100 ms).
+        // Si la emulación baja a ~85% (muchos corredores), el núcleo entrega
+        // menos audio por segundo real: estirar hasta ~18% mantiene el sonido
+        // continuo en vez de quedarse sin datos y distorsionar con huecos.
+        double base = (double) inputRate / OUTPUT_RATE;
+        double target = 4800.0;
+        double factor = Math.max(0.82, Math.min(1.08, queued / target));
+        double desired = base * factor;
+        if (smoothedRatio < 0) smoothedRatio = desired;
+        smoothedRatio += (desired - smoothedRatio) * 0.08;
+        double ratio = smoothedRatio;
 
         int outFrames = 0;
         int maxOut = out.length / 2;
@@ -576,8 +621,8 @@ public class EmulatorActivity extends Activity {
             double frac = resamplePos - i;
             int l0 = pendingAudio[i * 2], r0 = pendingAudio[i * 2 + 1];
             int l1 = pendingAudio[i * 2 + 2], r1 = pendingAudio[i * 2 + 3];
-            out[outFrames * 2] = limit((l0 + (l1 - l0) * frac) * 0.82);
-            out[outFrames * 2 + 1] = limit((r0 + (r1 - r0) * frac) * 0.82);
+            out[outFrames * 2] = limit((l0 + (l1 - l0) * frac) * 0.78);
+            out[outFrames * 2 + 1] = limit((r0 + (r1 - r0) * frac) * 0.78);
             outFrames++;
             resamplePos += ratio;
         }
@@ -592,13 +637,34 @@ public class EmulatorActivity extends Activity {
 
         if (outFrames > 0) {
             int written = audio.write(out, 0, outFrames * 2, AudioTrack.WRITE_NON_BLOCKING);
-            if (written > 0) audioFramesWritten += written / 2;
+            if (written < 0) written = 0;
+            audioFramesWritten += written / 2;
+            int left = outFrames - written / 2;
+            if (left > 0) {
+                int keep = Math.min(left, pendingOut.length / 2 - pendingOutFrames);
+                if (keep > 0) {
+                    System.arraycopy(out, written, pendingOut, pendingOutFrames * 2, keep * 2);
+                    pendingOutFrames += keep;
+                }
+            }
         }
     }
 
+    private void flushPendingOut() {
+        if (pendingOutFrames <= 0 || audio == null) return;
+        int written = audio.write(pendingOut, 0, pendingOutFrames * 2,
+                AudioTrack.WRITE_NON_BLOCKING);
+        if (written <= 0) return;
+        audioFramesWritten += written / 2;
+        int remain = pendingOutFrames - written / 2;
+        if (remain > 0)
+            System.arraycopy(pendingOut, written, pendingOut, 0, remain * 2);
+        pendingOutFrames = Math.max(0, remain);
+    }
+
     private short limit(double v) {
-        if (v > 28000) v = 28000 + (v - 28000) * 0.25;
-        else if (v < -28000) v = -28000 + (v + 28000) * 0.25;
+        if (v > 24000) v = 24000 + (v - 24000) * 0.18;
+        else if (v < -24000) v = -24000 + (v + 24000) * 0.18;
         if (v > 32767) v = 32767;
         else if (v < -32768) v = -32768;
         return (short) v;
@@ -627,6 +693,11 @@ public class EmulatorActivity extends Activity {
         Button alphaBtn = new Button(this);
         Button resetCtrlBtn = new Button(this);
         Button coverBtn = new Button(this);
+        Button moveScreenBtn = new Button(this);
+        Button screenSizeBtn = new Button(this);
+        Button resetScreenBtn = new Button(this);
+        moveScreenBtn.setText("🖥 Mover pantallas (arrastrar · pellizcar tamaño · ⚙ terminar)");
+        resetScreenBtn.setText("↩ Restablecer pantallas");
         saveStateBtn.setText("💾 Guardar estado…");
         loadStateBtn.setText("📂 Cargar estado…");
         moveBtn.setText("✋ Mover botones (arrastrar; ⚙ para terminar)");
@@ -649,6 +720,7 @@ public class EmulatorActivity extends Activity {
                     + " (aplica al reabrir)");
             sizeBtn.setText("Tamaño de botones: " + new String[]{"Chico", "Mediano", "Grande"}[ctrlScale]);
             alphaBtn.setText("Opacidad de botones: " + Math.round(ctrlAlpha * 100) + "%");
+            screenSizeBtn.setText("Tamaño de pantallas: " + Math.round(screenScale * 100) + "%");
         };
         refresh.run();
 
@@ -709,12 +781,28 @@ public class EmulatorActivity extends Activity {
             e.apply(); applyControlLayout(); toast("Controles restablecidos");
         });
         coverBtn.setOnClickListener(v -> captureCover());
+        screenSizeBtn.setOnClickListener(v -> {
+            float[] sizes = {0.7f, 0.85f, 1f, 1.15f, 1.3f};
+            int next = 0;
+            for (int i = 0; i < sizes.length; i++)
+                if (screenScale >= sizes[i] - 0.01f) next = (i + 1) % sizes.length;
+            screenScale = sizes[next];
+            saveScreenLayout(); refresh.run(); gameView.postInvalidate();
+        });
+        resetScreenBtn.setOnClickListener(v -> {
+            screenOffX = 0f; screenOffY = 0f; screenScale = 1f;
+            saveScreenLayout(); refresh.run(); gameView.postInvalidate();
+            toast("Pantallas restablecidas");
+        });
         box.addView(saveStateBtn);
         box.addView(loadStateBtn);
         box.addView(autoStateBtn);
         box.addView(speedBtn);
         box.addView(layoutBtn);
         box.addView(moveBtn);
+        box.addView(moveScreenBtn);
+        box.addView(screenSizeBtn);
+        box.addView(resetScreenBtn);
         box.addView(sizeBtn);
         box.addView(alphaBtn);
         box.addView(resetCtrlBtn);
@@ -740,6 +828,12 @@ public class EmulatorActivity extends Activity {
             dialog.dismiss();
             toast("Arrastra los botones a tu gusto y toca ⚙ para terminar");
         });
+        moveScreenBtn.setOnClickListener(v -> {
+            screenEditMode = true;
+            dialog.dismiss();
+            gameView.postInvalidate();
+            toast("Arrastra las pantallas, pellizca para el tamaño y toca ⚙ para terminar");
+        });
         resetBtn.setOnClickListener(v -> {
             Native.reset();
             dialog.dismiss();
@@ -749,7 +843,7 @@ public class EmulatorActivity extends Activity {
             finish();
         });
         dialog.setOnDismissListener(d -> {
-            paused = editMode;
+            paused = editMode || screenEditMode;
             hideSystemBars();
         });
         dialog.show();
@@ -815,7 +909,7 @@ public class EmulatorActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        paused = editMode;
+        paused = editMode || screenEditMode;
         hideSystemBars();
     }
 
@@ -843,6 +937,7 @@ public class EmulatorActivity extends Activity {
         private final Paint hudBg = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint linePaint = new Paint();
         private int touchPointer = -1;
+        private float lastEditX, lastEditY, lastPinchDist;
 
         GameView(Context context) {
             super(context);
@@ -864,10 +959,13 @@ public class EmulatorActivity extends Activity {
             int availH = Math.max(1, ch - reservedBottom - topReserve);
             int w = frameW, h = frameH;
             float scale = Math.min(cw / (float) w, availH / (float) h);
-            int dw = Math.max(1, (int) (w * scale));
-            int dh = Math.max(1, (int) (h * scale));
-            int dx = (cw - dw) / 2;
-            int dy = topReserve + Math.max(0, (availH - dh) / 2);
+            int dw = Math.max(1, (int) (w * scale * screenScale));
+            int dh = Math.max(1, (int) (h * scale * screenScale));
+            int dx = (cw - dw) / 2 + Math.round(screenOffX);
+            int dy = topReserve + Math.max(0, (availH - dh) / 2) + Math.round(screenOffY);
+            // Que siempre quede una parte visible para poder agarrarla.
+            dx = Math.max(-dw + dp(48), Math.min(cw - dp(48), dx));
+            dy = Math.max(-dh + dp(48), Math.min(ch - dp(48), dy));
             Rect dst = new Rect(dx, dy, dx + dw, dy + dh);
             screenRect = dst;
 
@@ -878,6 +976,19 @@ public class EmulatorActivity extends Activity {
             }
             canvas.drawLine(dx, dy + dh / 2f, dx + dw, dy + dh / 2f, linePaint);
 
+            if (screenEditMode) {
+                Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+                border.setStyle(Paint.Style.STROKE);
+                border.setStrokeWidth(dp(2));
+                border.setColor(Color.rgb(255, 150, 40));
+                canvas.drawRect(dx, dy, dx + dw, dy + dh, border);
+                String hint = "Arrastra · pellizca tamaño " + Math.round(screenScale * 100) + "% · ⚙ terminar";
+                float hw = hudPaint.measureText(hint);
+                RectF hb = new RectF((cw - hw) / 2 - dp(8), dp(54),
+                        (cw + hw) / 2 + dp(8), dp(54) + dp(28));
+                canvas.drawRoundRect(hb, dp(8), dp(8), hudBg);
+                canvas.drawText(hint, (cw - hw) / 2, dp(54) + dp(20), hudPaint);
+            }
             if (showFps) {
                 String text = hudText;
                 float tw = hudPaint.measureText(text);
@@ -888,6 +999,7 @@ public class EmulatorActivity extends Activity {
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
+            if (screenEditMode) return screenEditTouch(e);
             Rect r = screenRect;
             if (r.width() == 0 || r.height() == 0) return true;
             int action = e.getActionMasked();
@@ -915,6 +1027,38 @@ public class EmulatorActivity extends Activity {
             boolean inTouch = layoutMode == 0 ? fy >= 0.5f : fy < 0.5f;
             Native.setTouch(pressed && inTouch, px, py);
             if (!pressed) touchPointer = -1;
+            return true;
+        }
+
+        private boolean screenEditTouch(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (e.getPointerCount() >= 2) {
+                float dist = (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
+                if (action == MotionEvent.ACTION_POINTER_DOWN || lastPinchDist <= 0) {
+                    lastPinchDist = dist;
+                } else if (action == MotionEvent.ACTION_MOVE && dist > 0) {
+                    screenScale = Math.max(0.55f, Math.min(1.45f,
+                            screenScale * dist / lastPinchDist));
+                    lastPinchDist = dist;
+                    postInvalidate();
+                }
+                lastEditX = (e.getX(0) + e.getX(1)) / 2f;
+                lastEditY = (e.getY(0) + e.getY(1)) / 2f;
+                if (action == MotionEvent.ACTION_POINTER_UP) lastPinchDist = 0;
+                return true;
+            }
+            lastPinchDist = 0;
+            if (action == MotionEvent.ACTION_DOWN) {
+                lastEditX = e.getX(); lastEditY = e.getY();
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                screenOffX += e.getX() - lastEditX;
+                screenOffY += e.getY() - lastEditY;
+                lastEditX = e.getX(); lastEditY = e.getY();
+                postInvalidate();
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                saveScreenLayout();
+            }
             return true;
         }
 
