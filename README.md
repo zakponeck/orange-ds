@@ -1,15 +1,16 @@
 # Orange DS
 
 Emulador de Nintendo DS para el realme C75 de Brandon, estilo Orange GBA.
-La v1.2 corrige la pantalla blanca/letras raras al volver con el estado
-automático: el guardado ya no corre a la vez que la descarga del núcleo
-al salir, el estado lleva cabecera y CRC (si está dañado se descarta y se
-entra con la partida `.sav`) y el estado anterior de v1.0/v1.1 se aparta
-como `.bak`. Sobre la v1.1 (pantallas movibles/redimensionables y audio
-más suave en bajones) y la v1.0 completa (biblioteca con portadas,
-estados, controles movibles y ajustes por juego), con el rendimiento ya
-probado (Mario Kart DS a ~60 FPS en el C75, frameskip automático en
-bajones).
+La v1.3 mueve las pantallas superior e inferior **por separado**, cada
+una con su propio tamaño (40–180%): en ⚙ hay «Mover pantalla superior»
+y «Mover pantalla inferior», tamaños independientes y, en edición, tocar
+la otra pantalla la elige sin salir. Posición/tamaño se guardan por
+orientación y heredan el acomodo conjunto de v1.1/v1.2. Sobre la v1.2
+(estado automático seguro, sin pantalla blanca ni letras raras), la v1.1
+(audio más suave en bajones) y la v1.0 completa (biblioteca con
+portadas, estados, controles movibles y ajustes por juego), con el
+rendimiento ya probado (Mario Kart DS a ~60 FPS en el C75, bajones a
+54 FPS, frameskip automático).
 
 ## Qué trae
 
@@ -24,9 +25,11 @@ bajones).
 - **Controles movibles** a voluntad (arrastrar cruceta, ABXY, L/R,
   SELECT/START), tamaño chico/mediano/grande, opacidad, posiciones guardadas
   por orientación y restablecer.
-- **Pantallas movibles** (⚙ → Mover pantallas): arrastrar para ubicarlas y
-  pellizcar con dos dedos para el tamaño (55–145%), guardado por
-  orientación, con tamaños rápidos y restablecer.
+- **Pantallas movibles por separado** (⚙ → Mover pantalla superior /
+  inferior): arrastrar cada una y pellizcar con dos dedos para su tamaño
+  independiente (40–180%), tocar la otra en edición para cambiarla,
+  guardado por orientación, con tamaños rápidos por pantalla y
+  restablecer.
 - **Ajustes por juego**: perfil Rendimiento/Equilibrado/Calidad, frameskip
   automático o fijo (0–3), pantallas arriba/abajo o abajo/arriba, audio y
   filtro de pantalla; velocidad x1/x2 y contador de FPS visible.

@@ -36,7 +36,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.2: estado automático seguro (sin pantalla blanca ni letras raras al volver).
+// Orange DS v1.3: pantallas superior e inferior movibles por separado,
+// cada una con su propio tamaño (sobre el estado automático seguro de v1.2).
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
     static final int B = 0, Y = 1, SELECT = 2, START = 3, UP = 4, DOWN = 5, LEFT = 6, RIGHT = 7,
@@ -61,7 +62,8 @@ public class EmulatorActivity extends Activity {
     private int frontBitmap = 0;
     private volatile int frameW = 256;
     private volatile int frameH = 384;
-    private volatile Rect screenRect = new Rect();
+    private volatile Rect screenRectTop = new Rect();
+    private volatile Rect screenRectBottom = new Rect();
     private volatile String hudText = "FPS: --";
     private volatile int currentSkip = 0;
 
@@ -83,8 +85,12 @@ public class EmulatorActivity extends Activity {
     // el .autostate quedaba corrupto (pantalla blanca/letras raras al volver).
     private volatile boolean coreAlive = false;
     private volatile Thread lastSaveThread = null;
-    // Posición/tamaño de las pantallas, guardados por orientación.
-    private float screenOffX = 0f, screenOffY = 0f, screenScale = 1f;
+    // Posición/tamaño de cada pantalla por separado (0 = mitad superior
+    // del frame, 1 = mitad inferior), guardados por orientación.
+    private final float[] screenOffX = {0f, 0f};
+    private final float[] screenOffY = {0f, 0f};
+    private final float[] screenScale = {1f, 1f};
+    private volatile int editScreen = 0; // pantalla elegida en edición
     private final Object emuLock = new Object();
     private final java.util.Map<String, View> clusters = new java.util.HashMap<>();
     private int ctrlScale = 1; // 0 chico, 1 mediano, 2 grande
@@ -347,19 +353,32 @@ public class EmulatorActivity extends Activity {
 
     private void loadScreenLayout() {
         String o = orientKey();
-        screenOffX = prefs.getFloat("screen_" + o + "_x", 0f);
-        screenOffY = prefs.getFloat("screen_" + o + "_y", 0f);
-        screenScale = prefs.getFloat("screen_" + o + "_scale", 1f);
-        if (screenScale < 0.55f || screenScale > 1.45f) screenScale = 1f;
+        // Migración desde v1.1/v1.2: si aún no hay datos por pantalla, ambas
+        // heredan la posición/tamaño conjuntos que ya tenía Brandon.
+        float legacyX = prefs.getFloat("screen_" + o + "_x", 0f);
+        float legacyY = prefs.getFloat("screen_" + o + "_y", 0f);
+        float legacyScale = prefs.getFloat("screen_" + o + "_scale", 1f);
+        String[] names = {"top", "bottom"};
+        for (int i = 0; i < 2; i++) {
+            String k = "screen_" + o + "_" + names[i] + "_";
+            screenOffX[i] = prefs.getFloat(k + "x", legacyX);
+            screenOffY[i] = prefs.getFloat(k + "y", legacyY);
+            screenScale[i] = prefs.getFloat(k + "scale", legacyScale);
+            if (screenScale[i] < 0.4f || screenScale[i] > 1.8f) screenScale[i] = 1f;
+        }
     }
 
     private void saveScreenLayout() {
         String o = orientKey();
-        prefs.edit()
-                .putFloat("screen_" + o + "_x", screenOffX)
-                .putFloat("screen_" + o + "_y", screenOffY)
-                .putFloat("screen_" + o + "_scale", screenScale)
-                .apply();
+        String[] names = {"top", "bottom"};
+        SharedPreferences.Editor e = prefs.edit();
+        for (int i = 0; i < 2; i++) {
+            String k = "screen_" + o + "_" + names[i] + "_";
+            e.putFloat(k + "x", screenOffX[i])
+                    .putFloat(k + "y", screenOffY[i])
+                    .putFloat(k + "scale", screenScale[i]);
+        }
+        e.apply();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
@@ -804,10 +823,13 @@ public class EmulatorActivity extends Activity {
         Button alphaBtn = new Button(this);
         Button resetCtrlBtn = new Button(this);
         Button coverBtn = new Button(this);
-        Button moveScreenBtn = new Button(this);
-        Button screenSizeBtn = new Button(this);
+        Button moveTopBtn = new Button(this);
+        Button moveBottomBtn = new Button(this);
+        Button topSizeBtn = new Button(this);
+        Button bottomSizeBtn = new Button(this);
         Button resetScreenBtn = new Button(this);
-        moveScreenBtn.setText("🖥 Mover pantallas (arrastrar · pellizcar tamaño · ⚙ terminar)");
+        moveTopBtn.setText("🖥 Mover pantalla superior (arrastrar · pellizcar · ⚙ terminar)");
+        moveBottomBtn.setText("🖥 Mover pantalla inferior (arrastrar · pellizcar · ⚙ terminar)");
         resetScreenBtn.setText("↩ Restablecer pantallas");
         saveStateBtn.setText("💾 Guardar estado…");
         loadStateBtn.setText("📂 Cargar estado…");
@@ -831,7 +853,8 @@ public class EmulatorActivity extends Activity {
                     + " (aplica al reabrir)");
             sizeBtn.setText("Tamaño de botones: " + new String[]{"Chico", "Mediano", "Grande"}[ctrlScale]);
             alphaBtn.setText("Opacidad de botones: " + Math.round(ctrlAlpha * 100) + "%");
-            screenSizeBtn.setText("Tamaño de pantallas: " + Math.round(screenScale * 100) + "%");
+            topSizeBtn.setText("Tamaño pantalla superior: " + Math.round(screenScale[0] * 100) + "%");
+            bottomSizeBtn.setText("Tamaño pantalla inferior: " + Math.round(screenScale[1] * 100) + "%");
         };
         refresh.run();
 
@@ -892,16 +915,20 @@ public class EmulatorActivity extends Activity {
             e.apply(); applyControlLayout(); toast("Controles restablecidos");
         });
         coverBtn.setOnClickListener(v -> captureCover());
-        screenSizeBtn.setOnClickListener(v -> {
-            float[] sizes = {0.7f, 0.85f, 1f, 1.15f, 1.3f};
+        java.util.function.IntConsumer cycleSize = idx -> {
+            float[] sizes = {0.55f, 0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f, 1.75f};
             int next = 0;
             for (int i = 0; i < sizes.length; i++)
-                if (screenScale >= sizes[i] - 0.01f) next = (i + 1) % sizes.length;
-            screenScale = sizes[next];
+                if (screenScale[idx] >= sizes[i] - 0.01f) next = (i + 1) % sizes.length;
+            screenScale[idx] = sizes[next];
             saveScreenLayout(); refresh.run(); gameView.postInvalidate();
-        });
+        };
+        topSizeBtn.setOnClickListener(v -> cycleSize.accept(0));
+        bottomSizeBtn.setOnClickListener(v -> cycleSize.accept(1));
         resetScreenBtn.setOnClickListener(v -> {
-            screenOffX = 0f; screenOffY = 0f; screenScale = 1f;
+            for (int i = 0; i < 2; i++) {
+                screenOffX[i] = 0f; screenOffY[i] = 0f; screenScale[i] = 1f;
+            }
             saveScreenLayout(); refresh.run(); gameView.postInvalidate();
             toast("Pantallas restablecidas");
         });
@@ -911,8 +938,10 @@ public class EmulatorActivity extends Activity {
         box.addView(speedBtn);
         box.addView(layoutBtn);
         box.addView(moveBtn);
-        box.addView(moveScreenBtn);
-        box.addView(screenSizeBtn);
+        box.addView(moveTopBtn);
+        box.addView(moveBottomBtn);
+        box.addView(topSizeBtn);
+        box.addView(bottomSizeBtn);
         box.addView(resetScreenBtn);
         box.addView(sizeBtn);
         box.addView(alphaBtn);
@@ -939,12 +968,16 @@ public class EmulatorActivity extends Activity {
             dialog.dismiss();
             toast("Arrastra los botones a tu gusto y toca ⚙ para terminar");
         });
-        moveScreenBtn.setOnClickListener(v -> {
+        java.util.function.IntConsumer startScreenEdit = idx -> {
+            editScreen = idx;
             screenEditMode = true;
             dialog.dismiss();
             gameView.postInvalidate();
-            toast("Arrastra las pantallas, pellizca para el tamaño y toca ⚙ para terminar");
-        });
+            toast("Mueves la pantalla " + (idx == 0 ? "superior" : "inferior")
+                    + ": arrastra, pellizca el tamaño, toca la otra para cambiarla y ⚙ para terminar");
+        };
+        moveTopBtn.setOnClickListener(v -> startScreenEdit.accept(0));
+        moveBottomBtn.setOnClickListener(v -> startScreenEdit.accept(1));
         resetBtn.setOnClickListener(v -> {
             Native.reset();
             dialog.dismiss();
@@ -1075,44 +1108,84 @@ public class EmulatorActivity extends Activity {
             linePaint.setStrokeWidth(Math.max(1, dp(1)));
         }
 
+        // Rectángulo de una pantalla (0 superior, 1 inferior) con su propia
+        // posición y tamaño. La base es el acomodo conjunto de siempre:
+        // superior arriba e inferior justo debajo; cada una se desplaza y
+        // escala por separado desde ahí.
+        private Rect panelRect(int idx, int cw, int ch, int w, int h) {
+            int reservedBottom = cw > ch ? dp(40) : dp(150);
+            int topReserve = dp(52);
+            int availH = Math.max(1, ch - reservedBottom - topReserve);
+            float scale = Math.min(cw / (float) w, availH / (float) h);
+            int baseDw = Math.max(1, (int) (w * scale));
+            int baseDh = Math.max(1, (int) (h * scale));
+            int baseDx = (cw - baseDw) / 2;
+            int baseDy = topReserve + Math.max(0, (availH - baseDh) / 2);
+            int dw = Math.max(1, (int) (w * scale * screenScale[idx]));
+            int dh = Math.max(1, (int) ((h / 2f) * scale * screenScale[idx]));
+            // Al escalar, la pantalla crece desde su centro para que el
+            // pellizco no la desplace de golpe.
+            int cx = baseDx + baseDw / 2 + Math.round(screenOffX[idx]);
+            int cy = baseDy + (idx == 0 ? baseDh / 4 : baseDh * 3 / 4)
+                    + Math.round(screenOffY[idx]);
+            int dx = cx - dw / 2;
+            int dy = cy - dh / 2;
+            // Que siempre quede una parte visible para poder agarrarla.
+            dx = Math.max(-dw + dp(48), Math.min(cw - dp(48), dx));
+            dy = Math.max(-dh + dp(48), Math.min(ch - dp(48), dy));
+            return new Rect(dx, dy, dx + dw, dy + dh);
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             int cw = getWidth(), ch = getHeight();
             canvas.drawColor(Color.rgb(16, 10, 6));
-            int reservedBottom = cw > ch ? dp(40) : dp(150);
-            int topReserve = dp(52);
-            int availH = Math.max(1, ch - reservedBottom - topReserve);
             int w = frameW, h = frameH;
-            float scale = Math.min(cw / (float) w, availH / (float) h);
-            int dw = Math.max(1, (int) (w * scale * screenScale));
-            int dh = Math.max(1, (int) (h * scale * screenScale));
-            int dx = (cw - dw) / 2 + Math.round(screenOffX);
-            int dy = topReserve + Math.max(0, (availH - dh) / 2) + Math.round(screenOffY);
-            // Que siempre quede una parte visible para poder agarrarla.
-            dx = Math.max(-dw + dp(48), Math.min(cw - dp(48), dx));
-            dy = Math.max(-dh + dp(48), Math.min(ch - dp(48), dy));
-            Rect dst = new Rect(dx, dy, dx + dw, dy + dh);
-            screenRect = dst;
+            Rect top = panelRect(0, cw, ch, w, h);
+            Rect bottom = panelRect(1, cw, ch, w, h);
+            screenRectTop = top;
+            screenRectBottom = bottom;
 
             paint.setFilterBitmap(smooth);
             paint.setAntiAlias(smooth);
             synchronized (bitmapLock) {
-                canvas.drawBitmap(bitmaps[frontBitmap], new Rect(0, 0, w, h), dst, paint);
+                Bitmap bmp = bitmaps[frontBitmap];
+                // En edición, la pantalla elegida se dibuja encima si se solapan.
+                int first = screenEditMode ? 1 - editScreen : 0;
+                for (int n = 0; n < 2; n++) {
+                    int idx = n == 0 ? first : 1 - first;
+                    Rect dst = idx == 0 ? top : bottom;
+                    Rect src = idx == 0
+                            ? new Rect(0, 0, w, h / 2)
+                            : new Rect(0, h / 2, w, h);
+                    canvas.drawBitmap(bmp, src, dst, paint);
+                }
             }
-            canvas.drawLine(dx, dy + dh / 2f, dx + dw, dy + dh / 2f, linePaint);
 
             if (screenEditMode) {
-                Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
-                border.setStyle(Paint.Style.STROKE);
-                border.setStrokeWidth(dp(2));
-                border.setColor(Color.rgb(255, 150, 40));
-                canvas.drawRect(dx, dy, dx + dw, dy + dh, border);
-                String hint = "Arrastra · pellizca tamaño " + Math.round(screenScale * 100) + "% · ⚙ terminar";
+                for (int idx = 0; idx < 2; idx++) {
+                    Rect r = idx == 0 ? top : bottom;
+                    Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    border.setStyle(Paint.Style.STROKE);
+                    boolean sel = idx == editScreen;
+                    border.setStrokeWidth(dp(sel ? 3 : 1));
+                    border.setColor(sel ? Color.rgb(255, 150, 40)
+                            : Color.argb(140, 255, 150, 40));
+                    canvas.drawRect(r, border);
+                    String label = (idx == 0 ? "Superior " : "Inferior ")
+                            + Math.round(screenScale[idx] * 100) + "%";
+                    float lw = hudPaint.measureText(label);
+                    RectF lb = new RectF(r.left, r.top, r.left + lw + dp(16),
+                            r.top + dp(28));
+                    canvas.drawRoundRect(lb, dp(8), dp(8), hudBg);
+                    canvas.drawText(label, r.left + dp(8), r.top + dp(20), hudPaint);
+                }
+                String hint = "Arrastra · pellizca · toca la otra · ⚙ terminar";
                 float hw = hudPaint.measureText(hint);
-                RectF hb = new RectF((cw - hw) / 2 - dp(8), dp(54),
-                        (cw + hw) / 2 + dp(8), dp(54) + dp(28));
+                float hx = Math.max(dp(8), (cw - hw) / 2);
+                RectF hb = new RectF(hx - dp(8), dp(54), hx + hw + dp(8), dp(54) + dp(28));
                 canvas.drawRoundRect(hb, dp(8), dp(8), hudBg);
-                canvas.drawText(hint, (cw - hw) / 2, dp(54) + dp(20), hudPaint);
+                canvas.drawText(hint, hx, dp(54) + dp(20), hudPaint);
             }
             if (showFps) {
                 String text = hudText;
@@ -1125,14 +1198,16 @@ public class EmulatorActivity extends Activity {
 
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (screenEditMode) return screenEditTouch(e);
-            Rect r = screenRect;
+            // La pantalla táctil de la DS es la mitad inferior del frame
+            // (o la superior si el acomodo está invertido): su rectángulo
+            // propio manda, esté donde esté y mida lo que mida.
+            Rect r = layoutMode == 0 ? screenRectBottom : screenRectTop;
             if (r.width() == 0 || r.height() == 0) return true;
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
                 int idx = e.getActionIndex();
-                float fy = (e.getY(idx) - r.top) / (float) r.height();
-                boolean inTouch = layoutMode == 0 ? (fy >= 0.5f && fy <= 1.0f) : (fy >= 0f && fy < 0.5f);
-                if (inTouch) touchPointer = e.getPointerId(idx);
+                if (r.contains((int) e.getX(idx), (int) e.getY(idx)))
+                    touchPointer = e.getPointerId(idx);
             }
             if (touchPointer < 0) return true;
             int idx = e.findPointerIndex(touchPointer);
@@ -1142,42 +1217,61 @@ public class EmulatorActivity extends Activity {
                 return true;
             }
             float fx = (e.getX(idx) - r.left) / (float) r.width();
-            float fy = (e.getY(idx) - r.top) / (float) r.height();
+            float fyPanel = (e.getY(idx) - r.top) / (float) r.height();
+            // Coordenadas libretro sobre todo el frame (256x384).
+            float fy = layoutMode == 0 ? 0.5f + fyPanel / 2f : fyPanel / 2f;
             boolean pressed = action != MotionEvent.ACTION_UP
                     && action != MotionEvent.ACTION_POINTER_UP
                     && action != MotionEvent.ACTION_CANCEL;
-            // Coordenadas libretro sobre todo el frame; la mitad inferior es táctil.
             int px = clamp((int) (fx * 65534 - 32767));
             int py = clamp((int) (fy * 65534 - 32767));
-            boolean inTouch = layoutMode == 0 ? fy >= 0.5f : fy < 0.5f;
+            boolean inTouch = fx >= 0f && fx <= 1f && fyPanel >= 0f && fyPanel <= 1f;
             Native.setTouch(pressed && inTouch, px, py);
             if (!pressed) touchPointer = -1;
             return true;
         }
 
+        private int panelAt(float x, float y) {
+            // Si se solapan, gana la que está dibujada encima (la elegida);
+            // si el toque cae fuera, se queda la elegida.
+            Rect sel = editScreen == 0 ? screenRectTop : screenRectBottom;
+            Rect other = editScreen == 0 ? screenRectBottom : screenRectTop;
+            if (sel.contains((int) x, (int) y)) return editScreen;
+            if (other.contains((int) x, (int) y)) return 1 - editScreen;
+            return editScreen;
+        }
+
         private boolean screenEditTouch(MotionEvent e) {
             int action = e.getActionMasked();
             if (e.getPointerCount() >= 2) {
+                float mx = (e.getX(0) + e.getX(1)) / 2f;
+                float my = (e.getY(0) + e.getY(1)) / 2f;
+                if (action == MotionEvent.ACTION_POINTER_DOWN) editScreen = panelAt(mx, my);
                 float dist = (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
                 if (action == MotionEvent.ACTION_POINTER_DOWN || lastPinchDist <= 0) {
                     lastPinchDist = dist;
                 } else if (action == MotionEvent.ACTION_MOVE && dist > 0) {
-                    screenScale = Math.max(0.55f, Math.min(1.45f,
-                            screenScale * dist / lastPinchDist));
+                    screenScale[editScreen] = Math.max(0.4f, Math.min(1.8f,
+                            screenScale[editScreen] * dist / lastPinchDist));
                     lastPinchDist = dist;
                     postInvalidate();
                 }
-                lastEditX = (e.getX(0) + e.getX(1)) / 2f;
-                lastEditY = (e.getY(0) + e.getY(1)) / 2f;
-                if (action == MotionEvent.ACTION_POINTER_UP) lastPinchDist = 0;
+                lastEditX = mx;
+                lastEditY = my;
+                if (action == MotionEvent.ACTION_POINTER_UP) {
+                    lastPinchDist = 0;
+                    saveScreenLayout();
+                }
                 return true;
             }
             lastPinchDist = 0;
             if (action == MotionEvent.ACTION_DOWN) {
+                editScreen = panelAt(e.getX(), e.getY());
                 lastEditX = e.getX(); lastEditY = e.getY();
+                postInvalidate();
             } else if (action == MotionEvent.ACTION_MOVE) {
-                screenOffX += e.getX() - lastEditX;
-                screenOffY += e.getY() - lastEditY;
+                screenOffX[editScreen] += e.getX() - lastEditX;
+                screenOffY[editScreen] += e.getY() - lastEditY;
                 lastEditX = e.getX(); lastEditY = e.getY();
                 postInvalidate();
             } else if (action == MotionEvent.ACTION_UP
