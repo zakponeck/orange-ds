@@ -63,6 +63,9 @@ static struct {
     void (*unload_game)(void);
     void* (*get_memory_data)(unsigned);
     size_t (*get_memory_size)(unsigned);
+    size_t (*serialize_size)(void);
+    bool (*serialize)(void*, size_t);
+    bool (*unserialize)(const void*, size_t);
 } R;
 
 #define MAX_W 256
@@ -74,6 +77,10 @@ static volatile int touch_pressed = 0;
 static volatile int skip_video = 0;
 static volatile int touch_x = 0, touch_y = 0; // -32768..32767 sobre todo el frame
 static char system_dir[1024] = "";
+#define MAX_OPTS 16
+static char opt_keys[MAX_OPTS][64];
+static char opt_vals[MAX_OPTS][64];
+static int opt_count = 0;
 static char save_dir[1024] = "";
 
 #define AUDIO_CAP (65536 * 2)
@@ -95,6 +102,8 @@ static bool env_cb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             struct retro_variable* var = (struct retro_variable*)data;
             if (!var->key) { var->value = NULL; return false; }
+            for (int i = 0; i < opt_count; i++)
+                if (!strcmp(var->key, opt_keys[i])) { var->value = opt_vals[i]; return true; }
             // Perfil Rendimiento del prototipo: JIT + renderer por hilos, 1x, arranque directo.
             if (!strcmp(var->key, "melonds_jit_enable")) var->value = "enabled";
             else if (!strcmp(var->key, "melonds_threaded_renderer")) var->value = "enabled";
@@ -211,6 +220,7 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
     SYM(init); SYM(deinit); SYM(get_system_av_info);
     SYM(set_controller_port_device); SYM(reset); SYM(run);
     SYM(load_game); SYM(unload_game); SYM(get_memory_data); SYM(get_memory_size);
+    SYM(serialize_size); SYM(serialize); SYM(unserialize);
     R.set_environment(env_cb);
     R.set_video_refresh(video_cb);
     R.set_audio_sample(audio_cb);
@@ -386,4 +396,48 @@ Java_com_zakponeck_orangeds_Native_unload(JNIEnv* env, jclass clazz) {
     pthread_mutex_lock(&audio_lock);
     audio_head = audio_tail = 0;
     pthread_mutex_unlock(&audio_lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_setOption(JNIEnv* env, jclass clazz, jstring key, jstring value) {
+    (void)clazz;
+    const char* k = (*env)->GetStringUTFChars(env, key, NULL);
+    const char* v = (*env)->GetStringUTFChars(env, value, NULL);
+    int slot = -1;
+    for (int i = 0; i < opt_count; i++) if (!strcmp(k, opt_keys[i])) slot = i;
+    if (slot < 0 && opt_count < MAX_OPTS) slot = opt_count++;
+    if (slot >= 0) {
+        strncpy(opt_keys[slot], k, 63); opt_keys[slot][63] = 0;
+        strncpy(opt_vals[slot], v, 63); opt_vals[slot][63] = 0;
+    }
+    (*env)->ReleaseStringUTFChars(env, key, k);
+    (*env)->ReleaseStringUTFChars(env, value, v);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_zakponeck_orangeds_Native_serializeState(JNIEnv* env, jclass clazz) {
+    (void)clazz;
+    if (!R.serialize_size || !R.serialize) return NULL;
+    size_t size = R.serialize_size();
+    if (!size || size > 64 * 1024 * 1024) return NULL;
+    void* data = malloc(size);
+    if (!data) return NULL;
+    if (!R.serialize(data, size)) { free(data); return NULL; }
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)size);
+    if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)size, (jbyte*)data);
+    free(data);
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_zakponeck_orangeds_Native_unserializeState(JNIEnv* env, jclass clazz, jbyteArray data) {
+    (void)clazz;
+    if (!R.unserialize || !data) return JNI_FALSE;
+    jsize len = (*env)->GetArrayLength(env, data);
+    void* buf = malloc(len > 0 ? len : 1);
+    if (!buf) return JNI_FALSE;
+    (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte*)buf);
+    bool ok = R.unserialize(buf, (size_t)len);
+    free(buf);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }

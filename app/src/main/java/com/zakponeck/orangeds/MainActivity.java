@@ -1,15 +1,25 @@
 package com.zakponeck.orangeds;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.GridLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -20,73 +30,115 @@ import com.github.junrar.ArchiveOptions;
 import com.github.junrar.rarfile.FileHeader;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+// Orange DS v1.0: biblioteca con portadas, favoritos, recientes, búsqueda
+// y ajustes por juego. Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md).
 public class MainActivity extends Activity {
-    private LinearLayout list;
-    private File romsDir;
-    // Una ROM de DS pesa como máximo 512 MB; el tope evita bombas ZIP/RAR.
+    private GridLayout grid;
+    private TextView countLabel;
+    private File romsDir, coversDir;
+    private SharedPreferences prefs;
+    private String query = "";
+    private int sortMode = 0; // 0 recientes, 1 nombre, 2 tamaño, 3 favoritos
+    private String pendingCoverRom = null;
     private static final long MAX_ROM_BYTES = 1024L * 1024 * 1024;
     private static final long MAX_TOTAL_BYTES = 1536L * 1024 * 1024;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        romsDir = new File(getFilesDir(), "roms");
-        romsDir.mkdirs();
+        prefs = getSharedPreferences("orange_ds", MODE_PRIVATE);
+        sortMode = prefs.getInt("sort", 0);
+        romsDir = new File(getFilesDir(), "roms"); romsDir.mkdirs();
+        coversDir = new File(getFilesDir(), "covers"); coversDir.mkdirs();
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.rgb(24, 16, 10));
-        root.setPadding(40, 48, 40, 40);
+        root.setPadding(dp(16), dp(20), dp(16), dp(12));
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS v0.3");
+        title.setText("🍊 Orange DS");
         title.setTextColor(Color.rgb(255, 150, 40));
-        title.setTextSize(26);
+        title.setTextSize(28);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         root.addView(title);
 
-        TextView sub = new TextView(this);
-        sub.setText("Núcleo melonDS (GPL-3.0), JIT + renderer por hilos, resolución 1x, "
-                + "color y audio corregidos, FPS visibles y frameskip automático. "
-                + "Sin juegos ni BIOS incluidos: agrega tu ROM .nds, o un .zip/.rar "
-                + "que la contenga, y juega. "
-                + "En el juego, ⚙ abre perfil, frameskip, audio y pantalla.");
-        sub.setTextColor(Color.rgb(230, 220, 210));
-        sub.setTextSize(15);
-        sub.setPadding(0, 16, 0, 24);
-        root.addView(sub);
+        countLabel = new TextView(this);
+        countLabel.setTextColor(Color.rgb(220, 205, 190));
+        countLabel.setTextSize(13);
+        countLabel.setPadding(0, dp(2), 0, dp(10));
+        root.addView(countLabel);
 
+        EditText search = new EditText(this);
+        search.setHint("🔎 Buscar juego…");
+        search.setTextColor(Color.WHITE);
+        search.setHintTextColor(Color.rgb(170, 155, 140));
+        search.setSingleLine(true);
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                query = s.toString().toLowerCase(Locale.ROOT).trim();
+                refresh();
+            }
+            public void afterTextChanged(Editable s) {}
+        });
+        root.addView(search);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(8), 0, dp(4));
         Button add = new Button(this);
-        add.setText("➕ Agregar ROM (.nds, .zip o .rar)");
+        add.setText("➕ Agregar ROM");
+        add.setAllCaps(false);
         add.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
             startActivityForResult(i, 1);
         });
-        root.addView(add);
+        row.addView(add, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button sort = new Button(this);
+        sort.setAllCaps(false);
+        Runnable sortLabel = () -> sort.setText("Orden: " + new String[]{
+                "Recientes", "Nombre", "Tamaño", "Favoritos"}[sortMode]);
+        sortLabel.run();
+        sort.setOnClickListener(v -> {
+            sortMode = (sortMode + 1) % 4;
+            prefs.edit().putInt("sort", sortMode).apply();
+            sortLabel.run(); refresh();
+        });
+        row.addView(sort, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(row);
 
         ScrollView scroll = new ScrollView(this);
-        list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(0, 24, 0, 0);
-        scroll.addView(list);
+        grid = new GridLayout(this);
+        grid.setColumnCount(2);
+        grid.setPadding(0, dp(8), 0, dp(8));
+        scroll.addView(grid);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         TextView credit = new TextView(this);
-        credit.setText("Núcleo: melonDS de Arisotura y colaboradores (GPL-3.0). "
-                + "RAR con junrar (licencia UnRAR). "
-                + "Orange DS aporta la interfaz. Código fuente en el repo del proyecto.");
+        credit.setText("Toca un juego para jugar · toque largo: favorito, portada, ajustes del juego y más.\n"
+                + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0) · RAR con junrar (UnRAR). "
+                + "Sin juegos ni BIOS incluidos.");
         credit.setTextColor(Color.rgb(170, 160, 150));
-        credit.setTextSize(12);
+        credit.setTextSize(11);
         credit.setGravity(Gravity.CENTER);
         root.addView(credit);
 
@@ -94,38 +146,331 @@ public class MainActivity extends Activity {
         refresh();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        if (grid != null) refresh();
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    static String baseNameOf(File f) {
+        return f.getName().replaceAll("(?i)\\.nds$", "");
+    }
+
     private void refresh() {
-        list.removeAllViews();
+        grid.removeAllViews();
         File[] files = romsDir.listFiles((d, n) -> n.toLowerCase().endsWith(".nds"));
-        if (files == null || files.length == 0) {
+        if (files == null) files = new File[0];
+        List<File> games = new ArrayList<>();
+        for (File f : files) {
+            if (query.isEmpty() || f.getName().toLowerCase(Locale.ROOT).contains(query))
+                games.add(f);
+        }
+        Comparator<File> cmp;
+        if (sortMode == 1) cmp = Comparator.comparing(f -> f.getName().toLowerCase(Locale.ROOT));
+        else if (sortMode == 2) cmp = (a, b) -> Long.compare(b.length(), a.length());
+        else if (sortMode == 3) cmp = (a, b) -> {
+            boolean fa = prefs.getBoolean("fav_" + a.getName(), false);
+            boolean fb = prefs.getBoolean("fav_" + b.getName(), false);
+            if (fa != fb) return fa ? -1 : 1;
+            return a.getName().compareToIgnoreCase(b.getName());
+        };
+        else cmp = (a, b) -> Long.compare(
+                prefs.getLong("played_" + b.getName(), 0),
+                prefs.getLong("played_" + a.getName(), 0));
+        games.sort(cmp);
+
+        countLabel.setText(files.length + (files.length == 1 ? " juego" : " juegos")
+                + " · toca para jugar, toque largo para opciones");
+        if (games.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("Todavía no hay ROMs. Toca «Agregar ROM (.nds, .zip o .rar)».");
+            empty.setText(files.length == 0
+                    ? "Todavía no hay ROMs. Toca «➕ Agregar ROM» (.nds, .zip o .rar)."
+                    : "Ningún juego coincide con la búsqueda.");
             empty.setTextColor(Color.rgb(200, 190, 180));
-            list.addView(empty);
+            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+            grid.addView(empty);
             return;
         }
-        Arrays.sort(files);
-        for (File f : files) {
-            Button b = new Button(this);
-            b.setText("🎮 " + f.getName() + "  (" + (f.length() / 1024 / 1024) + " MB)");
-            b.setAllCaps(false);
-            b.setOnClickListener(v -> {
-                Intent i = new Intent(this, EmulatorActivity.class);
-                i.putExtra("rom", f.getAbsolutePath());
-                startActivity(i);
-            });
-            b.setOnLongClickListener(v -> {
-                if (f.delete()) { toast("ROM borrada de la biblioteca"); refresh(); }
-                return true;
-            });
-            list.addView(b);
+        int cardW = (getResources().getDisplayMetrics().widthPixels - dp(48)) / 2;
+        for (File f : games) grid.addView(card(f, cardW));
+    }
+
+    private View card(File rom, int cardW) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(43, 30, 20));
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        card.setBackground(bg);
+        GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+        lp.width = cardW;
+        lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        card.setLayoutParams(lp);
+
+        ImageView cover = new ImageView(this);
+        cover.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
+        cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        Bitmap bmp = loadCover(rom);
+        if (bmp != null) cover.setImageBitmap(bmp);
+        card.addView(cover);
+
+        boolean fav = prefs.getBoolean("fav_" + rom.getName(), false);
+        TextView name = new TextView(this);
+        name.setText((fav ? "★ " : "") + baseNameOf(rom).replace('_', ' '));
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(14);
+        name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        name.setMaxLines(2);
+        name.setPadding(0, dp(6), 0, 0);
+        card.addView(name);
+
+        TextView info = new TextView(this);
+        long played = prefs.getLong("played_" + rom.getName(), 0);
+        info.setText((rom.length() / 1024 / 1024) + " MB"
+                + (played > 0 ? " · jugado" : " · nuevo"));
+        info.setTextColor(Color.rgb(190, 175, 160));
+        info.setTextSize(11);
+        card.addView(info);
+
+        card.setOnClickListener(v -> play(rom));
+        card.setOnLongClickListener(v -> { gameMenu(rom); return true; });
+        return card;
+    }
+
+    private void play(File rom) {
+        prefs.edit().putLong("played_" + rom.getName(), System.currentTimeMillis()).apply();
+        Intent i = new Intent(this, EmulatorActivity.class);
+        i.putExtra("rom", rom.getAbsolutePath());
+        startActivity(i);
+    }
+
+    private void gameMenu(File rom) {
+        String base = baseNameOf(rom);
+        boolean fav = prefs.getBoolean("fav_" + rom.getName(), false);
+        String[] items = {
+                "▶ Jugar",
+                fav ? "☆ Quitar de favoritos" : "★ Agregar a favoritos",
+                "🖼 Cambiar portada (imagen)",
+                "🎨 Portada automática (icono del juego)",
+                "⚙ Ajustes de este juego",
+                "ℹ Información",
+                "🗑 Borrar ROM de la biblioteca"};
+        new AlertDialog.Builder(this)
+                .setTitle(base.replace('_', ' '))
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0: play(rom); break;
+                        case 1:
+                            prefs.edit().putBoolean("fav_" + rom.getName(), !fav).apply();
+                            refresh(); break;
+                        case 2:
+                            pendingCoverRom = rom.getName();
+                            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            i.addCategory(Intent.CATEGORY_OPENABLE);
+                            i.setType("image/*");
+                            startActivityForResult(i, 2);
+                            break;
+                        case 3: {
+                            File c = new File(coversDir, base + ".png");
+                            if (c.exists()) c.delete();
+                            refresh(); toast("Portada automática restaurada");
+                            break;
+                        }
+                        case 4: gameSettings(rom); break;
+                        case 5: gameInfo(rom); break;
+                        case 6:
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Borrar ROM")
+                                    .setMessage("¿Borrar «" + rom.getName()
+                                            + "» de la biblioteca? Tu partida .sav se conserva.")
+                                    .setPositiveButton("Borrar", (dd, w) -> {
+                                        if (rom.delete()) { toast("ROM borrada"); refresh(); }
+                                    })
+                                    .setNegativeButton("Cancelar", null)
+                                    .show();
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    /** Ajustes por juego: se guardan con prefijo game_<rom>_ y los lee el emulador. */
+    private void gameSettings(File rom) {
+        String p = "game_" + rom.getName() + "_";
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        Button profileBtn = new Button(this);
+        Button skipBtn = new Button(this);
+        Button layoutBtn = new Button(this);
+        Button audioBtn = new Button(this);
+        Button smoothBtn = new Button(this);
+        Button clearBtn = new Button(this);
+        clearBtn.setText("Usar ajustes generales (borrar los de este juego)");
+        Runnable refreshLabels = () -> {
+            profileBtn.setText("Perfil: " + new String[]{"Rendimiento", "Equilibrado", "Calidad"}
+                    [prefs.getInt(p + "profile", prefs.getInt("profile", 0))]);
+            int fs = prefs.getInt(p + "frameskip", prefs.getInt("frameskip", -1));
+            skipBtn.setText("Frameskip: " + (fs < 0 ? "Automático" : fs == 0 ? "Sin saltos" : fs));
+            layoutBtn.setText("Pantallas: " + (prefs.getInt(p + "layout", 0) == 0
+                    ? "Arriba / Abajo" : "Abajo / Arriba"));
+            audioBtn.setText("Audio: " + (prefs.getBoolean(p + "audio",
+                    prefs.getBoolean("audio", true)) ? "Activado" : "Silencio"));
+            smoothBtn.setText("Pantalla: " + (prefs.getBoolean(p + "smooth",
+                    prefs.getBoolean("smooth", false)) ? "Suave" : "Píxel nítido"));
+        };
+        refreshLabels.run();
+        profileBtn.setOnClickListener(v -> {
+            int cur = prefs.getInt(p + "profile", prefs.getInt("profile", 0));
+            prefs.edit().putInt(p + "profile", (cur + 1) % 3).apply(); refreshLabels.run();
+        });
+        skipBtn.setOnClickListener(v -> {
+            int cur = prefs.getInt(p + "frameskip", prefs.getInt("frameskip", -1)) + 1;
+            if (cur > 3) cur = -1;
+            prefs.edit().putInt(p + "frameskip", cur).apply(); refreshLabels.run();
+        });
+        layoutBtn.setOnClickListener(v -> {
+            int cur = prefs.getInt(p + "layout", 0);
+            prefs.edit().putInt(p + "layout", cur == 0 ? 1 : 0).apply(); refreshLabels.run();
+        });
+        audioBtn.setOnClickListener(v -> {
+            boolean cur = prefs.getBoolean(p + "audio", prefs.getBoolean("audio", true));
+            prefs.edit().putBoolean(p + "audio", !cur).apply(); refreshLabels.run();
+        });
+        smoothBtn.setOnClickListener(v -> {
+            boolean cur = prefs.getBoolean(p + "smooth", prefs.getBoolean("smooth", false));
+            prefs.edit().putBoolean(p + "smooth", !cur).apply(); refreshLabels.run();
+        });
+        clearBtn.setOnClickListener(v -> {
+            SharedPreferences.Editor e = prefs.edit();
+            for (String k : new String[]{"profile", "frameskip", "layout", "audio", "smooth"})
+                e.remove(p + k);
+            e.apply(); refreshLabels.run(); toast("Ajustes del juego borrados");
+        });
+        box.addView(profileBtn); box.addView(skipBtn); box.addView(layoutBtn);
+        box.addView(audioBtn); box.addView(smoothBtn); box.addView(clearBtn);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("⚙ " + baseNameOf(rom).replace('_', ' '))
+                .setView(scroll)
+                .setPositiveButton("Listo", null)
+                .show();
+    }
+
+    private void gameInfo(File rom) {
+        String base = baseNameOf(rom);
+        File sav = new File(new File(getFilesDir(), "saves"), base + ".sav");
+        File states = new File(getFilesDir(), "states");
+        int stateCount = 0;
+        File[] sf = states.listFiles((d, n) -> n.startsWith(base + ".state"));
+        if (sf != null) stateCount = sf.length;
+        String code = "";
+        try (RandomAccessFile raf = new RandomAccessFile(rom, "r")) {
+            byte[] head = new byte[16];
+            raf.readFully(head);
+            String title = new String(head, 0, 12, "US-ASCII").trim();
+            String gc = new String(head, 12, 4, "US-ASCII").trim();
+            code = "\nTítulo interno: " + title + "\nCódigo de juego: " + gc;
+        } catch (Exception ignored) {}
+        new AlertDialog.Builder(this)
+                .setTitle(base.replace('_', ' '))
+                .setMessage("Archivo: " + rom.getName()
+                        + "\nTamaño: " + (rom.length() / 1024 / 1024) + " MB" + code
+                        + "\nPartida guardada: " + (sav.exists()
+                            ? (sav.length() / 1024) + " KB" : "todavía no")
+                        + "\nEstados guardados: " + stateCount + " de 3")
+                .setPositiveButton("Cerrar", null)
+                .show();
+    }
+
+    /** Portada: imagen elegida > captura del juego > icono interno de la ROM. */
+    private Bitmap loadCover(File rom) {
+        File custom = new File(coversDir, baseNameOf(rom) + ".png");
+        if (custom.exists()) {
+            Bitmap b = BitmapFactory.decodeFile(custom.getAbsolutePath());
+            if (b != null) return b;
+        }
+        return ndsIcon(rom);
+    }
+
+    /** Lee el icono 32x32 del banner de la ROM DS y lo escala como portada. */
+    private Bitmap ndsIcon(File rom) {
+        try (RandomAccessFile raf = new RandomAccessFile(rom, "r")) {
+            raf.seek(0x68);
+            long banner = raf.read() | (raf.read() << 8) | (raf.read() << 16)
+                    | ((long) raf.read() << 24);
+            if (banner <= 0 || banner + 0x240 > raf.length()) return null;
+            raf.seek(banner + 0x20);
+            byte[] icon = new byte[512];
+            raf.readFully(icon);
+            raf.seek(banner + 0x220);
+            int[] palette = new int[16];
+            for (int i = 0; i < 16; i++) {
+                int c = raf.read() | (raf.read() << 8); // BGR555
+                int r = (c & 0x1F) * 255 / 31;
+                int g = ((c >> 5) & 0x1F) * 255 / 31;
+                int b = ((c >> 10) & 0x1F) * 255 / 31;
+                palette[i] = Color.rgb(r, g, b);
+            }
+            Bitmap small = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888);
+            for (int tileY = 0; tileY < 4; tileY++)
+                for (int tileX = 0; tileX < 4; tileX++)
+                    for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 8; x += 2) {
+                            int idx = ((tileY * 4 + tileX) * 32) + y * 4 + x / 2;
+                            int v = icon[idx] & 0xFF;
+                            int lo = v & 0x0F, hi = (v >> 4) & 0x0F;
+                            small.setPixel(tileX * 8 + x, tileY * 8 + y,
+                                    lo == 0 ? Color.TRANSPARENT : palette[lo]);
+                            small.setPixel(tileX * 8 + x + 1, tileY * 8 + y,
+                                    hi == 0 ? Color.TRANSPARENT : palette[hi]);
+                        }
+            // Fondo naranja oscuro detrás del icono transparente + escala nítida.
+            Bitmap big = Bitmap.createBitmap(256, 192, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas cv = new android.graphics.Canvas(big);
+            cv.drawColor(Color.rgb(58, 36, 18));
+            android.graphics.Paint paint = new android.graphics.Paint();
+            paint.setFilterBitmap(false);
+            cv.drawBitmap(small, null, new android.graphics.Rect(32, 0, 224, 192), paint);
+            return big;
+        } catch (Exception e) {
+            return null;
         }
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != 1 || res != RESULT_OK || data == null || data.getData() == null) return;
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
+        if (req == 2 && pendingCoverRom != null) {
+            final String romName = pendingCoverRom;
+            pendingCoverRom = null;
+            new Thread(() -> {
+                String msg;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    Bitmap bmp = BitmapFactory.decodeStream(in);
+                    if (bmp == null) throw new IOException("imagen no válida");
+                    File out = new File(coversDir, baseNameOf(new File(romName)) + ".png");
+                    try (FileOutputStream os = new FileOutputStream(out)) {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
+                    }
+                    msg = "Portada cambiada";
+                } catch (Exception e) {
+                    msg = "No se pudo poner la portada";
+                }
+                final String m = msg;
+                runOnUiThread(() -> { toast(m); refresh(); });
+            }, "cover").start();
+            return;
+        }
+        if (req != 1) return;
         String name = "juego.nds";
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
