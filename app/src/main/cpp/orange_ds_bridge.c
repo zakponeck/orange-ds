@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <android/bitmap.h>
 
 struct retro_game_info { const char* path; const void* data; size_t size; const char* meta; };
 struct retro_system_info { const char* library_name; const char* library_version; const char* valid_extensions; bool need_fullpath; bool block_extract; };
@@ -70,6 +71,7 @@ static uint32_t framebuf[MAX_W * MAX_H];
 static unsigned frame_w = MAX_W, frame_h = MAX_H;
 static volatile int buttons[16];
 static volatile int touch_pressed = 0;
+static volatile int skip_video = 0;
 static volatile int touch_x = 0, touch_y = 0; // -32768..32767 sobre todo el frame
 static char system_dir[1024] = "";
 static char save_dir[1024] = "";
@@ -101,6 +103,17 @@ static bool env_cb(unsigned cmd, void* data) {
             else if (!strcmp(var->key, "melonds_touch_mode")) var->value = "Touch";
             else if (!strcmp(var->key, "melonds_opengl_renderer")) var->value = "disabled";
             else if (!strcmp(var->key, "melonds_console_mode")) var->value = "DS";
+            else if (!strcmp(var->key, "melonds_jit_block_size")) var->value = "32";
+            else if (!strcmp(var->key, "melonds_jit_branch_optimisations")) var->value = "enabled";
+            else if (!strcmp(var->key, "melonds_jit_literal_optimisations")) var->value = "enabled";
+            else if (!strcmp(var->key, "melonds_jit_fast_memory")) var->value = "enabled";
+            else if (!strcmp(var->key, "melonds_audio_bitrate")) var->value = "Automatic";
+            else if (!strcmp(var->key, "melonds_audio_interpolation")) var->value = "Linear";
+            else if (!strcmp(var->key, "melonds_screen_gap")) var->value = "0";
+            else if (!strcmp(var->key, "melonds_language")) var->value = "Spanish";
+            else if (!strcmp(var->key, "melonds_use_fw_settings")) var->value = "disabled";
+            else if (!strcmp(var->key, "melonds_dsi_sdcard")) var->value = "disabled";
+            else if (!strcmp(var->key, "melonds_randomize_mac_address")) var->value = "disabled";
             else { var->value = NULL; return false; }
             return true;
         }
@@ -133,19 +146,34 @@ static void video_cb(const void* data, unsigned width, unsigned height, size_t p
     if (width > MAX_W) width = MAX_W;
     if (height > MAX_H) height = MAX_H;
     frame_w = width; frame_h = height;
+    if (skip_video) return; // frameskip: el núcleo sigue, solo no copiamos el frame
     const uint8_t* src = (const uint8_t*)data;
     for (unsigned y = 0; y < height; y++)
         memcpy(framebuf + y * MAX_W, src + y * pitch, width * 4);
 }
 
 static void audio_push(const int16_t* samples, size_t frames) {
-    pthread_mutex_lock(&audio_lock);
-    for (size_t i = 0; i < frames * 2; i++) {
-        size_t next = (audio_head + 1) % AUDIO_CAP;
-        if (next == audio_tail) break;
-        audio_buf[audio_head] = samples[i];
-        audio_head = next;
+    size_t count = frames * 2;
+    if (count >= AUDIO_CAP) { // conservar solo lo más reciente, alineado a estéreo
+        samples += count - (AUDIO_CAP - 2);
+        count = AUDIO_CAP - 2;
     }
+    pthread_mutex_lock(&audio_lock);
+    size_t used = (audio_head + AUDIO_CAP - audio_tail) % AUDIO_CAP;
+    size_t free_space = AUDIO_CAP - 1 - used;
+    if (count > free_space) {
+        // Descartar audio viejo (no el nuevo) para no acumular latencia ni
+        // reproducir sonido atrasado cuando la emulación va lenta.
+        size_t drop = count - free_space;
+        if (drop & 1) drop++;
+        audio_tail = (audio_tail + drop) % AUDIO_CAP;
+    }
+    size_t first = AUDIO_CAP - audio_head;
+    if (first > count) first = count;
+    memcpy(audio_buf + audio_head, samples, first * sizeof(int16_t));
+    if (count > first)
+        memcpy(audio_buf, samples + first, (count - first) * sizeof(int16_t));
+    audio_head = (audio_head + count) % AUDIO_CAP;
     pthread_mutex_unlock(&audio_lock);
 }
 static void audio_cb(int16_t l, int16_t r) { int16_t s[2] = {l, r}; audio_push(s, 1); }
@@ -226,9 +254,16 @@ Java_com_zakponeck_orangeds_Native_copyFrame(JNIEnv* env, jclass clazz, jobject 
     void* dst = (*env)->GetDirectBufferAddress(env, buffer);
     if (!dst) return 0;
     uint32_t* out = (uint32_t*)dst;
-    for (unsigned y = 0; y < frame_h; y++)
-        for (unsigned x = 0; x < frame_w; x++)
-            out[y * frame_w + x] = framebuf[y * MAX_W + x] | 0xFF000000u; // XRGB -> ARGB
+    for (unsigned y = 0; y < frame_h; y++) {
+        const uint32_t* src = framebuf + y * MAX_W;
+        uint32_t* row = out + y * frame_w;
+        for (unsigned x = 0; x < frame_w; x++) {
+            uint32_t p = src[x]; // XRGB8888 del núcleo
+            // Android ARGB_8888 en memoria es RGBA: hay que intercambiar R/B.
+            row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
+                     (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
+        }
+    }
     return (jint)(frame_w | (frame_h << 16));
 }
 
@@ -237,12 +272,18 @@ Java_com_zakponeck_orangeds_Native_drainAudio(JNIEnv* env, jclass clazz, jshortA
     (void)clazz;
     jsize cap = (*env)->GetArrayLength(env, out);
     int16_t tmp[8192];
-    size_t n = 0;
+    size_t want = (size_t)cap;
+    if (want > sizeof(tmp) / sizeof(tmp[0])) want = sizeof(tmp) / sizeof(tmp[0]);
+    if (want & 1) want--;
     pthread_mutex_lock(&audio_lock);
-    while (audio_tail != audio_head && n < (size_t)cap && n < sizeof(tmp) / 2) {
-        tmp[n++] = audio_buf[audio_tail];
-        audio_tail = (audio_tail + 1) % AUDIO_CAP;
-    }
+    size_t avail = (audio_head + AUDIO_CAP - audio_tail) % AUDIO_CAP;
+    size_t n = avail < want ? avail : want;
+    if (n & 1) n--;
+    size_t first = AUDIO_CAP - audio_tail;
+    if (first > n) first = n;
+    memcpy(tmp, audio_buf + audio_tail, first * sizeof(int16_t));
+    if (n > first) memcpy(tmp + first, audio_buf, (n - first) * sizeof(int16_t));
+    audio_tail = (audio_tail + n) % AUDIO_CAP;
     pthread_mutex_unlock(&audio_lock);
     if (n) (*env)->SetShortArrayRegion(env, out, 0, (jsize)n, tmp);
     return (jint)n;
@@ -286,6 +327,53 @@ Java_com_zakponeck_orangeds_Native_setSaveRam(JNIEnv* env, jclass clazz, jbyteAr
     jsize len = (*env)->GetArrayLength(env, data);
     if ((size_t)len > size) len = (jsize)size;
     (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte*)dst);
+}
+
+
+JNIEXPORT jint JNICALL
+Java_com_zakponeck_orangeds_Native_copyFrameToBitmap(JNIEnv* env, jclass clazz, jobject bitmap) {
+    (void)clazz;
+    AndroidBitmapInfo info;
+    void* pixels = NULL;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return 0;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+    unsigned w = frame_w < info.width ? frame_w : info.width;
+    unsigned h = frame_h < info.height ? frame_h : info.height;
+    for (unsigned y = 0; y < h; y++) {
+        const uint32_t* src = framebuf + y * MAX_W;
+        uint32_t* row = (uint32_t*)((uint8_t*)pixels + y * info.stride);
+        for (unsigned x = 0; x < w; x++) {
+            uint32_t p = src[x]; // XRGB8888 -> RGBA8888 en memoria Android
+            row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
+                     (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
+        }
+    }
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return (jint)(frame_w | (frame_h << 16));
+}
+
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_setSkipVideo(JNIEnv* env, jclass clazz, jboolean skip) {
+    (void)env; (void)clazz; skip_video = skip ? 1 : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_zakponeck_orangeds_Native_getSampleRate(JNIEnv* env, jclass clazz) {
+    (void)env; (void)clazz;
+    struct retro_system_av_info info;
+    memset(&info, 0, sizeof(info));
+    R.get_system_av_info(&info);
+    return info.timing.sample_rate > 0 ? (jint)(info.timing.sample_rate + 0.5) : 32768;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_zakponeck_orangeds_Native_getFps(JNIEnv* env, jclass clazz) {
+    (void)env; (void)clazz;
+    struct retro_system_av_info info;
+    memset(&info, 0, sizeof(info));
+    R.get_system_av_info(&info);
+    return info.timing.fps > 0 ? info.timing.fps : 59.826;
 }
 
 JNIEXPORT void JNICALL

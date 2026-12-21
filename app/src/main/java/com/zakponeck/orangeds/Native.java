@@ -1,5 +1,7 @@
 package com.zakponeck.orangeds;
 
+import android.graphics.Bitmap;
+
 import java.nio.ByteBuffer;
 
 public final class Native {
@@ -9,6 +11,10 @@ public final class Native {
     public static native boolean loadGame(String romPath);
     public static native void runFrame();
     public static native int copyFrame(ByteBuffer buffer);
+    public static native int copyFrameToBitmap(Bitmap bitmap);
+    public static native void setSkipVideo(boolean skip);
+    public static native int getSampleRate();
+    public static native double getFps();
     public static native int drainAudio(short[] out);
     public static native void setButton(int id, boolean pressed);
     public static native void setTouch(boolean pressed, int x, int y);

@@ -34,15 +34,16 @@ public class MainActivity extends Activity {
         root.setPadding(40, 48, 40, 40);
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS — prototipo");
+        title.setText("🍊 Orange DS v0.2");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(26);
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Prueba de rendimiento con núcleo melonDS (GPL-3.0), JIT + renderer por hilos, "
-                + "resolución original 1x y contador de FPS. Sin juegos ni BIOS incluidos: "
-                + "agrega tu ROM .nds y pruébala. Ideal: un juego 2D y uno 3D, y anota los FPS.");
+        sub.setText("Núcleo melonDS (GPL-3.0), JIT + renderer por hilos, resolución 1x, "
+                + "color y audio corregidos, FPS visibles y frameskip automático. "
+                + "Sin juegos ni BIOS incluidos: agrega tu ROM .nds y juega. "
+                + "En el juego, ⚙ abre perfil, frameskip, audio y pantalla.");
         sub.setTextColor(Color.rgb(230, 220, 210));
         sub.setTextSize(15);
         sub.setPadding(0, 16, 0, 24);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Orange DS (prototipo) — compila núcleo melonDS libretro (GPL-3.0, JIT arm64)
+# Orange DS — compila núcleo melonDS libretro (GPL-3.0, JIT arm64)
 # + puente propio + APK firmado. Solo arm64-v8a: el JIT de melonDS es de 64 bits.
 # Requiere: JDK 17 (JAVA_HOME), Android NDK (ANDROID_NDK_HOME), SDK 35 (ANDROID_HOME).
 set -euo pipefail
@@ -40,7 +40,7 @@ echo "=== Puente Orange DS arm64-v8a ==="
   --target=aarch64-linux-android26 -O3 -DNDEBUG -fPIC -shared \
   -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
   app/src/main/cpp/orange_ds_bridge.c \
-  -o "$WORK/apk/lib/arm64-v8a/liborangeds.so" -ldl -llog
+  -o "$WORK/apk/lib/arm64-v8a/liborangeds.so" -ldl -llog -ljnigraphics
 
 # 2) Recursos + manifiesto
 BT="$ANDROID_HOME/build-tools/35.0.0"

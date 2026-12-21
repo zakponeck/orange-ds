@@ -1,15 +1,17 @@
-# Orange DS (prototipo de rendimiento)
+# Orange DS
 
-Prototipo chico para medir si un emulador de Nintendo DS abierto rinde bien en el
-realme C75 de Brandon antes de construir una app completa estilo Orange GBA.
+Emulador de Nintendo DS en construcción para el realme C75 de Brandon, estilo
+Orange GBA. La v0.2 corrige color y audio del prototipo y agrega frameskip.
 
 ## Qué trae
 
 - Núcleo **melonDS** (libretro) con **JIT arm64** y renderer de software por hilos,
   resolución original 1x, arranque directo (sin BIOS/firmware).
-- **Contador de FPS visible** (meta: 60).
-- Dos pantallas apiladas, pantalla inferior táctil, controles básicos
-  (cruceta, A/B/X/Y, L/R, SELECT/START), audio y guardado `.sav`.
+- **Contador de FPS visible** con velocidad y frames mostrados (meta: 59.8).
+- **Frameskip** automático o fijo (0–3), perfiles Rendimiento/Equilibrado/Calidad.
+- Audio remuestreado correctamente de 32768 Hz a 48000 Hz.
+- Dos pantallas apiladas, pantalla inferior táctil, controles compactos
+  multitáctil (cruceta, A/B/X/Y, L/R, SELECT/START), menú ⚙ y guardado `.sav`.
 - Sin juegos ni archivos de Nintendo incluidos: agrega tu ROM `.nds`.
 
 ## Cómo probar
