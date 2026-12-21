@@ -36,8 +36,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.3: pantallas superior e inferior movibles por separado,
-// cada una con su propio tamaño (sobre el estado automático seguro de v1.2).
+// Orange DS v1.4: pulido de estabilidad, audio, guardado .sav y controles
+// (sobre las pantallas por separado de v1.3 y el estado seguro de v1.2).
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
     static final int B = 0, Y = 1, SELECT = 2, START = 3, UP = 4, DOWN = 5, LEFT = 6, RIGHT = 7,
@@ -80,6 +80,11 @@ public class EmulatorActivity extends Activity {
     private volatile boolean autoState = true;
     private volatile boolean editMode = false;
     private volatile boolean screenEditMode = false;
+    private volatile boolean settingsOpen = false;
+    private volatile boolean audioFlushRequested = false;
+    private int lastSaveRamHash = 0;
+    private boolean saveRamHashKnown = false;
+    private volatile boolean savWriteBusy = false;
     // El núcleo solo se descarga tras esperar al hilo que guarda el estado:
     // antes serialize() y unload/deinit podían correr a la vez al salir y
     // el .autostate quedaba corrupto (pantalla blanca/letras raras al volver).
@@ -112,9 +117,10 @@ public class EmulatorActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("orange_ds", MODE_PRIVATE);
-        romName = new File(getIntent().getStringExtra("rom")).getName();
+        String romExtra = getIntent() != null ? getIntent().getStringExtra("rom") : null;
+        if (romExtra == null || romExtra.isEmpty()) { finish(); return; }
+        romName = new File(romExtra).getName();
         gamePrefix = "game_" + romName + "_";
         profile = prefs.getInt(gamePrefix + "profile", prefs.getInt("profile", 0));
         frameskipMode = prefs.getInt(gamePrefix + "frameskip", prefs.getInt("frameskip", -1));
@@ -125,10 +131,17 @@ public class EmulatorActivity extends Activity {
         autoState = prefs.getBoolean("autostate", true);
         ctrlScale = prefs.getInt("ctrl_scale", 1);
         ctrlAlpha = prefs.getFloat("ctrl_alpha", 1f);
+        // Preferencias fuera de rango (p. ej. de una versión anterior) no
+        // deben tumbar la app al abrir ajustes: se acotan a valores válidos.
+        profile = Math.max(0, Math.min(2, profile));
+        frameskipMode = Math.max(-1, Math.min(3, frameskipMode));
+        layoutMode = layoutMode == 1 ? 1 : 0;
+        ctrlScale = Math.max(0, Math.min(2, ctrlScale));
+        if (!(ctrlAlpha >= 0.3f && ctrlAlpha <= 1f)) ctrlAlpha = 1f;
         loadScreenLayout();
         for (Bitmap b : bitmaps) { b.setHasAlpha(false); b.eraseColor(Color.rgb(16, 10, 6)); }
 
-        romPath = getIntent().getStringExtra("rom");
+        romPath = romExtra;
         File rom = new File(romPath);
         File saves = new File(getFilesDir(), "saves");
         saves.mkdirs();
@@ -261,7 +274,7 @@ public class EmulatorActivity extends Activity {
         b.setText(label);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(15);
+        b.setTextSize(label.length() > 2 ? 12 : 15);
         b.setBackground(buttonBg());
         b.setMinWidth(0);
         b.setMinHeight(0);
@@ -314,7 +327,35 @@ public class EmulatorActivity extends Activity {
             v.setAlpha(ctrlAlpha);
             v.setTranslationX(prefs.getFloat("ctrl_" + orientKey() + "_" + e.getKey() + "_x", 0f));
             v.setTranslationY(prefs.getFloat("ctrl_" + orientKey() + "_" + e.getKey() + "_y", 0f));
+            clampCluster(v);
         }
+    }
+
+    // Ningún grupo de botones (sobre todo ⚙, la única salida de los ajustes)
+    // puede quedar fuera de la pantalla: siempre quedan 48dp visibles.
+    // También rescata posiciones guardadas fuera de pantalla por versiones
+    // anteriores, sin borrar el resto del acomodo.
+    private void clampCluster(View v) {
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int sh = getResources().getDisplayMetrics().heightPixels;
+        int keep = dp(48);
+        float maxTx = Math.max(0, sw - keep);
+        float maxTy = Math.max(0, sh - keep);
+        v.setTranslationX(Math.max(-maxTx, Math.min(maxTx, v.getTranslationX())));
+        v.setTranslationY(Math.max(-maxTy, Math.min(maxTy, v.getTranslationY())));
+    }
+
+    private void clearInputs() {
+        for (int id = 0; id < 16; id++) Native.setButton(id, false);
+        Native.setTouch(false, 0, 0);
+        if (gameView != null) gameView.touchPointer = -1;
+    }
+
+    private void updateKeepScreenOn() {
+        if (running && !paused && !settingsOpen)
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     private float dragStartRawX, dragStartRawY, dragStartTx, dragStartTy;
@@ -330,6 +371,7 @@ public class EmulatorActivity extends Activity {
         } else if (action == MotionEvent.ACTION_MOVE) {
             cluster.setTranslationX(dragStartTx + e.getRawX() - dragStartRawX);
             cluster.setTranslationY(dragStartTy + e.getRawY() - dragStartRawY);
+            clampCluster(cluster);
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             String name = tag != null ? tag.toString() : "x";
             prefs.edit()
@@ -345,6 +387,9 @@ public class EmulatorActivity extends Activity {
         editMode = false;
         screenEditMode = false;
         paused = false;
+        clearInputs();
+        audioFlushRequested = true;
+        updateKeepScreenOn();
         if (wasScreen) saveScreenLayout();
         toast(wasScreen ? "Pantallas guardadas" : "Controles guardados");
         gameView.postInvalidate();
@@ -423,10 +468,16 @@ public class EmulatorActivity extends Activity {
                     if (data == null || data.length == 0) throw new Exception("sin datos");
                     byte[] out = ".autostate".equals(suffix) ? wrapAutoState(data) : data;
                     File tmp = new File(stateFile(suffix).getAbsolutePath() + ".tmp");
-                    try (FileOutputStream os = new FileOutputStream(tmp)) { os.write(out); }
-                    if (!tmp.renameTo(stateFile(suffix))) throw new Exception("no se pudo guardar");
+                    try (FileOutputStream os = new FileOutputStream(tmp)) {
+                        os.write(out);
+                        os.getFD().sync(); // que un corte no deje el estado a medias
+                    }
+                    if (!tmp.renameTo(stateFile(suffix))) {
+                        tmp.delete();
+                        throw new Exception("no se pudo guardar");
+                    }
                     if (label != null)
-                        msg = label + " guardado (" + (data.length / 1024 / 1024) + " MB)";
+                        msg = label + " guardado (" + formatSize(data.length) + ")";
                 } catch (Exception ex) {
                     if (label != null) msg = "No se pudo guardar el estado";
                 }
@@ -439,6 +490,12 @@ public class EmulatorActivity extends Activity {
         lastSaveThread = t;
         t.start();
         return t;
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes >= 1024 * 1024)
+            return String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
+        return Math.max(1, bytes / 1024) + " KB";
     }
 
     private byte[] readAll(File f) throws Exception {
@@ -510,6 +567,25 @@ public class EmulatorActivity extends Activity {
         }
     }
 
+    // Muestra de inmediato el frame tras cargar estado/reiniciar, aunque el
+    // juego esté en pausa detrás del diálogo de ajustes.
+    private void refreshFrameOnce() {
+        synchronized (emuLock) {
+            if (!coreAlive) return;
+            Native.runFrame();
+            int back = 1 - frontBitmap;
+            int wh = Native.copyFrameToBitmap(bitmaps[back]);
+            int w = wh & 0xFFFF, h = (wh >> 16) & 0xFFFF;
+            if (w > 0 && h > 0) {
+                frameW = w; frameH = h;
+                synchronized (bitmapLock) { frontBitmap = back; }
+            }
+        }
+        short[] discard = new short[8192];
+        while (Native.drainAudio(discard) > 0) { /* audio del estado anterior */ }
+        if (gameView != null) gameView.postInvalidate();
+    }
+
     private void hideSystemBars() {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = getWindow().getInsetsController();
@@ -559,6 +635,8 @@ public class EmulatorActivity extends Activity {
                 int off = 0, n;
                 while ((n = in.read(data, off, data.length - off)) > 0) off += n;
                 Native.setSaveRam(data);
+                lastSaveRamHash = java.util.Arrays.hashCode(data);
+                saveRamHashKnown = true;
             } catch (Exception ignored) {}
         }
 
@@ -599,6 +677,7 @@ public class EmulatorActivity extends Activity {
         audio.play();
 
         running = true;
+        updateKeepScreenOn();
         emuThread = new Thread(this::emuLoop, "orange-ds-emu");
         emuThread.setPriority(Thread.MAX_PRIORITY - 1);
         emuThread.start();
@@ -622,15 +701,36 @@ public class EmulatorActivity extends Activity {
         int displayedFrames = 0;
         long frameIndex = 0;
         int skipCountdown = 0;
+        double coreNsEma = targetNs;
+        boolean audioGateWasOpen = true;
+        long lastSavCheck = System.nanoTime();
 
         while (running) {
             if (paused) {
+                if (audioGateWasOpen) { flushAudioQueue(); audioGateWasOpen = false; }
                 try { Thread.sleep(40); } catch (InterruptedException ignored) {}
                 next = System.nanoTime();
                 fpsStart = next;
                 coreFrames = 0;
                 displayedFrames = 0;
                 continue;
+            }
+            // Al volver de pausa, silenciar, cambiar velocidad o cargar un
+            // estado, la cola vieja se descarta: si no, sonaba un trozo del
+            // momento anterior y el remuestreador arrancaba desfasado.
+            boolean audioGateOpen = audioOn && speed == 1;
+            if (audioFlushRequested || audioGateOpen != audioGateWasOpen) {
+                flushAudioQueue();
+                audioFlushRequested = false;
+                audioGateWasOpen = audioGateOpen;
+            }
+            // Partida .sav: respaldo periódico solo si cambió, para que un
+            // cierre forzado o quedarse sin batería no pierda lo guardado
+            // en el juego desde el último onPause.
+            long nowSav = System.nanoTime();
+            if (nowSav - lastSavCheck >= 20_000_000_000L) {
+                lastSavCheck = nowSav;
+                maybeAutoSaveRam();
             }
 
             boolean skip;
@@ -672,12 +772,16 @@ public class EmulatorActivity extends Activity {
             coreFrames++;
             frameIndex++;
 
-            // Frameskip automático según lo que tardó el núcleo en este frame.
+            // Frameskip automático según el costo sostenido del núcleo
+            // (promedio móvil): un pico suelto de un frame ya no provoca un
+            // salto innecesario, pero un bajón continuo (muchos corredores)
+            // sigue recuperando velocidad igual que antes.
+            if (!skip) coreNsEma += (coreNs - coreNsEma) * 0.35;
             if (frameskipMode < 0 && !skip) {
                 int max = maxAutoSkip();
-                if (coreNs > targetNs * 2.2) skipCountdown = max;
-                else if (coreNs > targetNs * 1.6) skipCountdown = Math.min(2, max);
-                else if (coreNs > targetNs * 1.15) skipCountdown = Math.min(1, max);
+                if (coreNsEma > targetNs * 2.2) skipCountdown = max;
+                else if (coreNsEma > targetNs * 1.6) skipCountdown = Math.min(2, max);
+                else if (coreNsEma > targetNs * 1.15) skipCountdown = Math.min(1, max);
             }
 
             long now = System.nanoTime();
@@ -700,14 +804,66 @@ public class EmulatorActivity extends Activity {
             next += targetNs / speed;
             long sleep = next - System.nanoTime();
             if (sleep > 0) {
-                try { Thread.sleep(sleep / 1_000_000, (int) (sleep % 1_000_000)); }
-                catch (InterruptedException ignored) {}
+                // parkNanos afina mejor que sleep en esperas cortas y evita
+                // pasarse del ritmo (menos tirones sin gastar CPU girando).
+                java.util.concurrent.locks.LockSupport.parkNanos(sleep);
             } else if (sleep < -targetNs) {
                 next = System.nanoTime(); // atrasado: no acumular deuda
                 if (frameskipMode < 0 && skipCountdown == 0)
                     skipCountdown = 1; // recuperar velocidad saltando un frame
             }
         }
+    }
+
+    // Solo lo llama el hilo de emulación (dueño del remuestreador).
+    private void flushAudioQueue() {
+        pendingFrames = 0;
+        pendingOutFrames = 0;
+        resamplePos = 0;
+        smoothedRatio = -1;
+        if (audio != null) {
+            try {
+                audio.pause();
+                audio.flush();
+                audio.play();
+                audioFramesWritten = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void maybeAutoSaveRam() {
+        if (!coreAlive || savWriteBusy) return;
+        byte[] ram;
+        synchronized (emuLock) {
+            if (!coreAlive) return;
+            ram = Native.getSaveRam();
+        }
+        if (ram == null || ram.length == 0) return;
+        if (!saveFile.exists()) {
+            boolean blank = true;
+            for (byte b : ram) if (b != (byte) 0xFF && b != 0) { blank = false; break; }
+            if (blank) return; // el juego aún no guarda nada
+        }
+        int hash = java.util.Arrays.hashCode(ram);
+        if (saveRamHashKnown && hash == lastSaveRamHash) return;
+        lastSaveRamHash = hash;
+        saveRamHashKnown = true;
+        savWriteBusy = true;
+        new Thread(() -> {
+            try { writeSaveRamAtomic(ram); }
+            finally { savWriteBusy = false; }
+        }, "sav-autosave").start();
+    }
+
+    private void writeSaveRamAtomic(byte[] ram) {
+        try {
+            File tmp = new File(saveFile.getAbsolutePath() + ".tmp");
+            try (FileOutputStream os = new FileOutputStream(tmp)) {
+                os.write(ram);
+                os.getFD().sync();
+            }
+            if (!tmp.renameTo(saveFile)) tmp.delete();
+        } catch (Exception ignored) {}
     }
 
     // El núcleo entrega audio a 32768 Hz; antes se reproducía como 48000 Hz
@@ -721,8 +877,16 @@ public class EmulatorActivity extends Activity {
         // Primero reintentar lo que AudioTrack no aceptó antes: perder un
         // trozo a mitad de bloque producía clics/distorsión leve.
         flushPendingOut();
-        long queued = audioFramesWritten - audio.getPlaybackHeadPosition();
-        if (queued > 16000) return; // cola llena: descartar para no atrasar el sonido
+        long queued = audioFramesWritten
+                - Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
+        if (queued < 0) queued = 0; // contador de AudioTrack envuelto
+        if (queued > 16000) {
+            // Cola llena: descartar para no atrasar el sonido, y limpiar lo
+            // pendiente para no reproducir un trozo viejo tras el hueco.
+            pendingFrames = 0;
+            resamplePos = 0;
+            return;
+        }
 
         if (pendingFrames + inFrames > pendingAudio.length / 2) {
             pendingFrames = 0;
@@ -737,27 +901,40 @@ public class EmulatorActivity extends Activity {
         // continuo en vez de quedarse sin datos y distorsionar con huecos.
         double base = (double) inputRate / OUTPUT_RATE;
         double target = 4800.0;
-        double factor = Math.max(0.82, Math.min(1.08, queued / target));
+        // Zona muerta cerca de la meta: sin ella el tono se modulaba todo
+        // el tiempo persiguiendo variaciones mínimas de la cola.
+        double factor = (queued > target * 0.85 && queued < target * 1.15)
+                ? 1.0
+                : Math.max(0.82, Math.min(1.08, queued / target));
         double desired = base * factor;
         if (smoothedRatio < 0) smoothedRatio = desired;
-        smoothedRatio += (desired - smoothedRatio) * 0.08;
+        // Reacción rápida al estirar (bajón: urge no quedarse sin datos) y
+        // lenta al volver (evita vaivenes de tono al recuperarse).
+        double alpha = desired < smoothedRatio ? 0.25 : 0.04;
+        smoothedRatio += (desired - smoothedRatio) * alpha;
         double ratio = smoothedRatio;
 
         int outFrames = 0;
         int maxOut = out.length / 2;
         while (outFrames < maxOut) {
             int i = (int) resamplePos;
-            if (i + 1 >= pendingFrames) break;
+            if (i + 2 >= pendingFrames) break;
             double frac = resamplePos - i;
-            int l0 = pendingAudio[i * 2], r0 = pendingAudio[i * 2 + 1];
-            int l1 = pendingAudio[i * 2 + 2], r1 = pendingAudio[i * 2 + 3];
-            out[outFrames * 2] = limit((l0 + (l1 - l0) * frac) * 0.78);
-            out[outFrames * 2 + 1] = limit((r0 + (r1 - r0) * frac) * 0.78);
+            // Interpolación cúbica Catmull-Rom: menos aspereza que la lineal
+            // al pasar 32768->48000 Hz, con costo despreciable a este ritmo.
+            int im = Math.max(0, i - 1);
+            out[outFrames * 2] = limit(cubic(
+                    pendingAudio[im * 2], pendingAudio[i * 2],
+                    pendingAudio[i * 2 + 2], pendingAudio[i * 2 + 4], frac) * 0.78);
+            out[outFrames * 2 + 1] = limit(cubic(
+                    pendingAudio[im * 2 + 1], pendingAudio[i * 2 + 1],
+                    pendingAudio[i * 2 + 3], pendingAudio[i * 2 + 5], frac) * 0.78);
             outFrames++;
             resamplePos += ratio;
         }
 
         int consumed = Math.min((int) resamplePos, pendingFrames);
+        if (consumed > 1) consumed--; // guardar 1 frame previo para la cúbica
         if (consumed > 0) {
             int remain = pendingFrames - consumed;
             System.arraycopy(pendingAudio, consumed * 2, pendingAudio, 0, remain * 2);
@@ -768,6 +945,7 @@ public class EmulatorActivity extends Activity {
         if (outFrames > 0) {
             int written = audio.write(out, 0, outFrames * 2, AudioTrack.WRITE_NON_BLOCKING);
             if (written < 0) written = 0;
+            written &= ~1; // nunca partir un par estéreo
             audioFramesWritten += written / 2;
             int left = outFrames - written / 2;
             if (left > 0) {
@@ -785,11 +963,19 @@ public class EmulatorActivity extends Activity {
         int written = audio.write(pendingOut, 0, pendingOutFrames * 2,
                 AudioTrack.WRITE_NON_BLOCKING);
         if (written <= 0) return;
+        written &= ~1;
         audioFramesWritten += written / 2;
         int remain = pendingOutFrames - written / 2;
         if (remain > 0)
             System.arraycopy(pendingOut, written, pendingOut, 0, remain * 2);
         pendingOutFrames = Math.max(0, remain);
+    }
+
+    private static double cubic(double p0, double p1, double p2, double p3, double t) {
+        double t2 = t * t, t3 = t2 * t;
+        return 0.5 * ((2 * p1) + (-p0 + p2) * t
+                + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2
+                + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
     }
 
     private short limit(double v) {
@@ -800,8 +986,40 @@ public class EmulatorActivity extends Activity {
         return (short) v;
     }
 
+    private android.widget.TextView sectionLabel(String text) {
+        android.widget.TextView t = new android.widget.TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.rgb(255, 150, 40));
+        t.setTextSize(13);
+        t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        t.setPadding(dp(4), dp(14), dp(4), dp(4));
+        return t;
+    }
+
+    private void styleSettingsButton(Button b) {
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        b.setMinHeight(dp(48));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(52, 36, 22));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.argb(140, 255, 150, 40));
+        b.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(3), 0, dp(3));
+        b.setLayoutParams(lp);
+    }
+
     private void showSettings() {
         paused = true;
+        settingsOpen = true;
+        clearInputs();
+        updateKeepScreenOn();
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), dp(8));
@@ -838,10 +1056,16 @@ public class EmulatorActivity extends Activity {
         coverBtn.setText("🖼 Usar esta pantalla como portada");
         resetBtn.setText("Reiniciar juego");
         exitBtn.setText("Salir");
+        for (Button b : new Button[]{profileBtn, skipBtn, audioBtn, smoothBtn,
+                fpsBtn, resetBtn, exitBtn, saveStateBtn, loadStateBtn,
+                autoStateBtn, speedBtn, layoutBtn, moveBtn, sizeBtn, alphaBtn,
+                resetCtrlBtn, coverBtn, moveTopBtn, moveBottomBtn, topSizeBtn,
+                bottomSizeBtn, resetScreenBtn}) styleSettingsButton(b);
 
         Runnable refresh = () -> {
             profileBtn.setText("Perfil: " + new String[]{
-                    "Rendimiento", "Equilibrado", "Calidad"}[profile]);
+                    "Rendimiento", "Equilibrado", "Calidad"}[profile]
+                    + " (salto auto máx. " + maxAutoSkip() + ")");
             skipBtn.setText("Frameskip: " + (frameskipMode < 0
                     ? "Automático" : frameskipMode == 0 ? "Sin saltos" : String.valueOf(frameskipMode)));
             audioBtn.setText("Audio: " + (audioOn ? "Activado" : "Silencio"));
@@ -932,26 +1156,31 @@ public class EmulatorActivity extends Activity {
             saveScreenLayout(); refresh.run(); gameView.postInvalidate();
             toast("Pantallas restablecidas");
         });
+        box.addView(sectionLabel("PARTIDA"));
         box.addView(saveStateBtn);
         box.addView(loadStateBtn);
         box.addView(autoStateBtn);
         box.addView(speedBtn);
+        box.addView(sectionLabel("PANTALLAS"));
         box.addView(layoutBtn);
-        box.addView(moveBtn);
         box.addView(moveTopBtn);
         box.addView(moveBottomBtn);
         box.addView(topSizeBtn);
         box.addView(bottomSizeBtn);
         box.addView(resetScreenBtn);
+        box.addView(sectionLabel("CONTROLES"));
+        box.addView(moveBtn);
         box.addView(sizeBtn);
         box.addView(alphaBtn);
         box.addView(resetCtrlBtn);
-        box.addView(coverBtn);
+        box.addView(sectionLabel("RENDIMIENTO Y ASPECTO"));
         box.addView(profileBtn);
         box.addView(skipBtn);
         box.addView(audioBtn);
         box.addView(smoothBtn);
         box.addView(fpsBtn);
+        box.addView(coverBtn);
+        box.addView(sectionLabel("JUEGO"));
         box.addView(resetBtn);
         box.addView(exitBtn);
 
@@ -965,12 +1194,14 @@ public class EmulatorActivity extends Activity {
                 .create();
         moveBtn.setOnClickListener(v -> {
             editMode = true;
+            clearInputs();
             dialog.dismiss();
             toast("Arrastra los botones a tu gusto y toca ⚙ para terminar");
         });
         java.util.function.IntConsumer startScreenEdit = idx -> {
             editScreen = idx;
             screenEditMode = true;
+            clearInputs();
             dialog.dismiss();
             gameView.postInvalidate();
             toast("Mueves la pantalla " + (idx == 0 ? "superior" : "inferior")
@@ -979,7 +1210,10 @@ public class EmulatorActivity extends Activity {
         moveTopBtn.setOnClickListener(v -> startScreenEdit.accept(0));
         moveBottomBtn.setOnClickListener(v -> startScreenEdit.accept(1));
         resetBtn.setOnClickListener(v -> {
-            Native.reset();
+            synchronized (emuLock) { if (coreAlive) Native.reset(); }
+            clearInputs();
+            audioFlushRequested = true;
+            refreshFrameOnce();
             dialog.dismiss();
         });
         exitBtn.setOnClickListener(v -> {
@@ -987,7 +1221,10 @@ public class EmulatorActivity extends Activity {
             finish();
         });
         dialog.setOnDismissListener(d -> {
+            settingsOpen = false;
             paused = editMode || screenEditMode;
+            clearInputs();
+            updateKeepScreenOn();
             hideSystemBars();
         });
         dialog.show();
@@ -1008,8 +1245,12 @@ public class EmulatorActivity extends Activity {
                     else {
                         File f = stateFile(".state" + slot);
                         if (!f.exists()) toast("Ese estado está vacío");
-                        else toast(loadStateFile(f)
-                                ? "Estado " + slot + " cargado" : "No se pudo cargar el estado");
+                        else if (loadStateFile(f)) {
+                            clearInputs();
+                            audioFlushRequested = true;
+                            refreshFrameOnce();
+                            toast("Estado " + slot + " cargado");
+                        } else toast("No se pudo cargar el estado");
                     }
                 })
                 .show();
@@ -1025,9 +1266,12 @@ public class EmulatorActivity extends Activity {
                 }
                 File dir = new File(getFilesDir(), "covers"); dir.mkdirs();
                 File out = new File(dir, romName.replaceAll("(?i)\\.nds$", "") + ".png");
-                try (FileOutputStream os = new FileOutputStream(out)) {
+                File tmp = new File(out.getAbsolutePath() + ".tmp");
+                try (FileOutputStream os = new FileOutputStream(tmp)) {
                     copy.compress(Bitmap.CompressFormat.PNG, 100, os);
                 }
+                copy.recycle();
+                if (!tmp.renameTo(out)) { tmp.delete(); throw new Exception("rename"); }
                 msg = "Portada guardada desde el juego";
             } catch (Exception e) { msg = "No se pudo guardar la portada"; }
             final String m = msg;
@@ -1036,17 +1280,27 @@ public class EmulatorActivity extends Activity {
     }
 
     private void saveRam() {
-        try {
-            byte[] ram = Native.getSaveRam();
-            if (ram != null && ram.length > 0) {
-                try (FileOutputStream os = new FileOutputStream(saveFile)) { os.write(ram); }
+        // Bajo emuLock: antes podía leer la SRAM mientras el núcleo corría
+        // un frame y escribir una .sav a medias. Escritura atómica además:
+        // un corte a mitad ya no corrompe la partida anterior.
+        byte[] ram = null;
+        synchronized (emuLock) {
+            if (coreAlive) {
+                try { ram = Native.getSaveRam(); } catch (Exception ignored) {}
             }
-        } catch (Exception ignored) {}
+        }
+        if (ram != null && ram.length > 0) {
+            lastSaveRamHash = java.util.Arrays.hashCode(ram);
+            saveRamHashKnown = true;
+            writeSaveRamAtomic(ram);
+        }
     }
 
     @Override protected void onPause() {
         super.onPause();
         paused = true;
+        clearInputs();
+        updateKeepScreenOn();
         saveRam();
         // Sin toast: el aviso tapaba los controles al volver.
         if (autoState && running && coreAlive) saveState(".autostate", null);
@@ -1054,7 +1308,10 @@ public class EmulatorActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        paused = editMode || screenEditMode;
+        // Si el diálogo de ajustes sigue abierto, el juego sigue en pausa
+        // detrás de él (antes volvía a correr sin verse).
+        paused = editMode || screenEditMode || settingsOpen;
+        updateKeepScreenOn();
         hideSystemBars();
     }
 
@@ -1080,7 +1337,7 @@ public class EmulatorActivity extends Activity {
                 Native.unload();
             }
         }
-        if (audio != null) {
+        if (audio != null && (emuThread == null || !emuThread.isAlive())) {
             try { audio.stop(); } catch (Exception ignored) {}
             audio.release();
         }
@@ -1094,8 +1351,11 @@ public class EmulatorActivity extends Activity {
         private final Paint hudPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint hudBg = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint linePaint = new Paint();
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Rect srcTop = new Rect(), srcBottom = new Rect();
         private int touchPointer = -1;
         private float lastEditX, lastEditY, lastPinchDist;
+        private boolean editAnchorReset = false;
 
         GameView(Context context) {
             super(context);
@@ -1106,6 +1366,7 @@ public class EmulatorActivity extends Activity {
             hudBg.setColor(Color.argb(170, 0, 0, 0));
             linePaint.setColor(Color.argb(160, 255, 150, 40));
             linePaint.setStrokeWidth(Math.max(1, dp(1)));
+            borderPaint.setStyle(Paint.Style.STROKE);
         }
 
         // Rectángulo de una pantalla (0 superior, 1 inferior) con su propia
@@ -1155,9 +1416,9 @@ public class EmulatorActivity extends Activity {
                 for (int n = 0; n < 2; n++) {
                     int idx = n == 0 ? first : 1 - first;
                     Rect dst = idx == 0 ? top : bottom;
-                    Rect src = idx == 0
-                            ? new Rect(0, 0, w, h / 2)
-                            : new Rect(0, h / 2, w, h);
+                    Rect src = idx == 0 ? srcTop : srcBottom;
+                    if (idx == 0) src.set(0, 0, w, h / 2);
+                    else src.set(0, h / 2, w, h);
                     canvas.drawBitmap(bmp, src, dst, paint);
                 }
             }
@@ -1165,13 +1426,11 @@ public class EmulatorActivity extends Activity {
             if (screenEditMode) {
                 for (int idx = 0; idx < 2; idx++) {
                     Rect r = idx == 0 ? top : bottom;
-                    Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    border.setStyle(Paint.Style.STROKE);
                     boolean sel = idx == editScreen;
-                    border.setStrokeWidth(dp(sel ? 3 : 1));
-                    border.setColor(sel ? Color.rgb(255, 150, 40)
+                    borderPaint.setStrokeWidth(dp(sel ? 3 : 1));
+                    borderPaint.setColor(sel ? Color.rgb(255, 150, 40)
                             : Color.argb(140, 255, 150, 40));
-                    canvas.drawRect(r, border);
+                    canvas.drawRect(r, borderPaint);
                     String label = (idx == 0 ? "Superior " : "Inferior ")
                             + Math.round(screenScale[idx] * 100) + "%";
                     float lw = hudPaint.measureText(label);
@@ -1187,12 +1446,20 @@ public class EmulatorActivity extends Activity {
                 canvas.drawRoundRect(hb, dp(8), dp(8), hudBg);
                 canvas.drawText(hint, hx, dp(54) + dp(20), hudPaint);
             }
-            if (showFps) {
+            if (showFps && !screenEditMode) {
                 String text = hudText;
+                float baseSize = dp(13);
+                hudPaint.setTextSize(baseSize);
                 float tw = hudPaint.measureText(text);
+                float maxTw = Math.max(dp(80), cw - dp(40));
+                if (tw > maxTw) {
+                    hudPaint.setTextSize(baseSize * maxTw / tw);
+                    tw = hudPaint.measureText(text);
+                }
                 RectF bg = new RectF(dp(8), dp(54), dp(8) + tw + dp(16), dp(54) + dp(28));
                 canvas.drawRoundRect(bg, dp(8), dp(8), hudBg);
                 canvas.drawText(text, dp(16), dp(54) + dp(20), hudPaint);
+                hudPaint.setTextSize(baseSize);
             }
         }
 
@@ -1216,17 +1483,36 @@ public class EmulatorActivity extends Activity {
                 touchPointer = -1;
                 return true;
             }
+            boolean liftingTouch = action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL
+                    || (action == MotionEvent.ACTION_POINTER_UP
+                        && e.getPointerId(e.getActionIndex()) == touchPointer);
+            boolean pressed = !liftingTouch;
+            if (!pressed && action == MotionEvent.ACTION_POINTER_UP
+                    && e.getPointerCount() > 1) {
+                // Otro dedo sigue sobre la pantalla táctil: se le pasa el
+                // control en vez de soltar el stylus de golpe.
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    if (i == e.getActionIndex()) continue;
+                    if (r.contains((int) e.getX(i), (int) e.getY(i))) {
+                        touchPointer = e.getPointerId(i);
+                        idx = i;
+                        pressed = true;
+                        break;
+                    }
+                }
+            }
             float fx = (e.getX(idx) - r.left) / (float) r.width();
             float fyPanel = (e.getY(idx) - r.top) / (float) r.height();
+            // Deslizar un poco fuera del borde sujeta el stylus en el borde
+            // (dibujar/escribir) en vez de soltarlo; se suelta al levantar.
+            fx = Math.max(0f, Math.min(1f, fx));
+            fyPanel = Math.max(0f, Math.min(1f, fyPanel));
             // Coordenadas libretro sobre todo el frame (256x384).
             float fy = layoutMode == 0 ? 0.5f + fyPanel / 2f : fyPanel / 2f;
-            boolean pressed = action != MotionEvent.ACTION_UP
-                    && action != MotionEvent.ACTION_POINTER_UP
-                    && action != MotionEvent.ACTION_CANCEL;
             int px = clamp((int) (fx * 65534 - 32767));
             int py = clamp((int) (fy * 65534 - 32767));
-            boolean inTouch = fx >= 0f && fx <= 1f && fyPanel >= 0f && fyPanel <= 1f;
-            Native.setTouch(pressed && inTouch, px, py);
+            Native.setTouch(pressed, px, py);
             if (!pressed) touchPointer = -1;
             return true;
         }
@@ -1254,12 +1540,18 @@ public class EmulatorActivity extends Activity {
                     screenScale[editScreen] = Math.max(0.4f, Math.min(1.8f,
                             screenScale[editScreen] * dist / lastPinchDist));
                     lastPinchDist = dist;
+                    // La pantalla también sigue el centro del pellizco.
+                    screenOffX[editScreen] += mx - lastEditX;
+                    screenOffY[editScreen] += my - lastEditY;
                     postInvalidate();
                 }
                 lastEditX = mx;
                 lastEditY = my;
                 if (action == MotionEvent.ACTION_POINTER_UP) {
                     lastPinchDist = 0;
+                    // El dedo que queda no debe hacer saltar la pantalla:
+                    // su próximo movimiento solo reancla la referencia.
+                    editAnchorReset = true;
                     saveScreenLayout();
                 }
                 return true;
@@ -1268,14 +1560,20 @@ public class EmulatorActivity extends Activity {
             if (action == MotionEvent.ACTION_DOWN) {
                 editScreen = panelAt(e.getX(), e.getY());
                 lastEditX = e.getX(); lastEditY = e.getY();
+                editAnchorReset = false;
                 postInvalidate();
             } else if (action == MotionEvent.ACTION_MOVE) {
-                screenOffX[editScreen] += e.getX() - lastEditX;
-                screenOffY[editScreen] += e.getY() - lastEditY;
+                if (editAnchorReset) {
+                    editAnchorReset = false;
+                } else {
+                    screenOffX[editScreen] += e.getX() - lastEditX;
+                    screenOffY[editScreen] += e.getY() - lastEditY;
+                }
                 lastEditX = e.getX(); lastEditY = e.getY();
                 postInvalidate();
             } else if (action == MotionEvent.ACTION_UP
                     || action == MotionEvent.ACTION_CANCEL) {
+                editAnchorReset = false;
                 saveScreenLayout();
             }
             return true;

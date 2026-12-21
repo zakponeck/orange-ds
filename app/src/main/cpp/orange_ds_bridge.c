@@ -82,6 +82,8 @@ static char opt_keys[MAX_OPTS][64];
 static char opt_vals[MAX_OPTS][64];
 static int opt_count = 0;
 static char save_dir[1024] = "";
+static int core_initialized = 0;
+static int game_loaded = 0;
 
 #define AUDIO_CAP (65536 * 2)
 static int16_t audio_buf[AUDIO_CAP];
@@ -157,11 +159,16 @@ static void video_cb(const void* data, unsigned width, unsigned height, size_t p
     frame_w = width; frame_h = height;
     if (skip_video) return; // frameskip: el núcleo sigue, solo no copiamos el frame
     const uint8_t* src = (const uint8_t*)data;
+    if (width == MAX_W && pitch == (size_t)width * 4) {
+        memcpy(framebuf, src, (size_t)width * height * 4);
+        return;
+    }
     for (unsigned y = 0; y < height; y++)
         memcpy(framebuf + y * MAX_W, src + y * pitch, width * 4);
 }
 
 static void audio_push(const int16_t* samples, size_t frames) {
+    if (!samples || frames == 0) return;
     size_t count = frames * 2;
     if (count >= AUDIO_CAP) { // conservar solo lo más reciente, alineado a estéreo
         samples += count - (AUDIO_CAP - 2);
@@ -221,6 +228,7 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
     SYM(set_controller_port_device); SYM(reset); SYM(run);
     SYM(load_game); SYM(unload_game); SYM(get_memory_data); SYM(get_memory_size);
     SYM(serialize_size); SYM(serialize); SYM(unserialize);
+    if (core_initialized) return JNI_TRUE; // ya inicializado: no re-init
     R.set_environment(env_cb);
     R.set_video_refresh(video_cb);
     R.set_audio_sample(audio_cb);
@@ -228,6 +236,7 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
     R.set_input_poll(input_poll_cb);
     R.set_input_state(input_state_cb);
     R.init();
+    core_initialized = 1;
     R.set_controller_port_device(0, 1);
     return JNI_TRUE;
 }
@@ -235,10 +244,18 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
 JNIEXPORT jboolean JNICALL
 Java_com_zakponeck_orangeds_Native_loadGame(JNIEnv* env, jclass clazz, jstring romPath) {
     (void)clazz;
+    if (!core_initialized || !R.load_game) return JNI_FALSE;
     const char* path = (*env)->GetStringUTFChars(env, romPath, NULL);
+    if (!path) return JNI_FALSE;
     FILE* f = fopen(path, "rb");
     if (!f) { (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE; }
-    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f); (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE;
+    }
+    long size = ftell(f);
+    if (size < 512 || size > 1024L * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f); (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE;
+    }
     void* data = malloc(size);
     if (!data || fread(data, 1, size, f) != (size_t)size) {
         fclose(f); free(data);
@@ -248,6 +265,7 @@ Java_com_zakponeck_orangeds_Native_loadGame(JNIEnv* env, jclass clazz, jstring r
     fclose(f);
     struct retro_game_info info = { path, data, (size_t)size, NULL };
     bool ok = R.load_game(&info);
+    game_loaded = ok ? 1 : 0;
     free(data);
     (*env)->ReleaseStringUTFChars(env, romPath, path);
     return ok ? JNI_TRUE : JNI_FALSE;
@@ -255,7 +273,8 @@ Java_com_zakponeck_orangeds_Native_loadGame(JNIEnv* env, jclass clazz, jstring r
 
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_runFrame(JNIEnv* env, jclass clazz) {
-    (void)env; (void)clazz; R.run();
+    (void)env; (void)clazz;
+    if (core_initialized && game_loaded && R.run) R.run();
 }
 
 JNIEXPORT jint JNICALL
@@ -309,17 +328,21 @@ JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_setTouch(JNIEnv* env, jclass clazz, jboolean pressed, jint x, jint y) {
     (void)env; (void)clazz;
     touch_pressed = pressed ? 1 : 0;
+    if (x < -32767) x = -32767; else if (x > 32767) x = 32767;
+    if (y < -32767) y = -32767; else if (y > 32767) y = 32767;
     touch_x = x; touch_y = y;
 }
 
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_reset(JNIEnv* env, jclass clazz) {
-    (void)env; (void)clazz; R.reset();
+    (void)env; (void)clazz;
+    if (core_initialized && game_loaded && R.reset) R.reset();
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_zakponeck_orangeds_Native_getSaveRam(JNIEnv* env, jclass clazz) {
     (void)clazz;
+    if (!core_initialized || !game_loaded || !R.get_memory_size) return NULL;
     size_t size = R.get_memory_size(RETRO_MEMORY_SAVE_RAM);
     void* data = R.get_memory_data(RETRO_MEMORY_SAVE_RAM);
     if (!size || !data) return NULL;
@@ -331,6 +354,7 @@ Java_com_zakponeck_orangeds_Native_getSaveRam(JNIEnv* env, jclass clazz) {
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_setSaveRam(JNIEnv* env, jclass clazz, jbyteArray data) {
     (void)clazz;
+    if (!core_initialized || !game_loaded || !R.get_memory_size || !data) return;
     size_t size = R.get_memory_size(RETRO_MEMORY_SAVE_RAM);
     void* dst = R.get_memory_data(RETRO_MEMORY_SAVE_RAM);
     if (!size || !dst) return;
@@ -351,8 +375,8 @@ Java_com_zakponeck_orangeds_Native_copyFrameToBitmap(JNIEnv* env, jclass clazz, 
     unsigned w = frame_w < info.width ? frame_w : info.width;
     unsigned h = frame_h < info.height ? frame_h : info.height;
     for (unsigned y = 0; y < h; y++) {
-        const uint32_t* src = framebuf + y * MAX_W;
-        uint32_t* row = (uint32_t*)((uint8_t*)pixels + y * info.stride);
+        const uint32_t* __restrict__ src = framebuf + y * MAX_W;
+        uint32_t* __restrict__ row = (uint32_t*)((uint8_t*)pixels + y * info.stride);
         for (unsigned x = 0; x < w; x++) {
             uint32_t p = src[x]; // XRGB8888 -> RGBA8888 en memoria Android
             row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
@@ -371,6 +395,7 @@ Java_com_zakponeck_orangeds_Native_setSkipVideo(JNIEnv* env, jclass clazz, jbool
 JNIEXPORT jint JNICALL
 Java_com_zakponeck_orangeds_Native_getSampleRate(JNIEnv* env, jclass clazz) {
     (void)env; (void)clazz;
+    if (!core_initialized || !R.get_system_av_info) return 32768;
     struct retro_system_av_info info;
     memset(&info, 0, sizeof(info));
     R.get_system_av_info(&info);
@@ -380,6 +405,7 @@ Java_com_zakponeck_orangeds_Native_getSampleRate(JNIEnv* env, jclass clazz) {
 JNIEXPORT jdouble JNICALL
 Java_com_zakponeck_orangeds_Native_getFps(JNIEnv* env, jclass clazz) {
     (void)env; (void)clazz;
+    if (!core_initialized || !R.get_system_av_info) return 59.826;
     struct retro_system_av_info info;
     memset(&info, 0, sizeof(info));
     R.get_system_av_info(&info);
@@ -389,8 +415,11 @@ Java_com_zakponeck_orangeds_Native_getFps(JNIEnv* env, jclass clazz) {
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_unload(JNIEnv* env, jclass clazz) {
     (void)env; (void)clazz;
-    R.unload_game();
-    R.deinit();
+    // Descarga idempotente: un doble unload ya no llama al núcleo dos veces.
+    if (game_loaded && R.unload_game) R.unload_game();
+    game_loaded = 0;
+    if (core_initialized && R.deinit) R.deinit();
+    core_initialized = 0;
     memset((void*)buttons, 0, sizeof(buttons));
     touch_pressed = 0;
     pthread_mutex_lock(&audio_lock);
@@ -417,7 +446,7 @@ Java_com_zakponeck_orangeds_Native_setOption(JNIEnv* env, jclass clazz, jstring 
 JNIEXPORT jint JNICALL
 Java_com_zakponeck_orangeds_Native_serializeSize(JNIEnv* env, jclass clazz) {
     (void)env; (void)clazz;
-    if (!R.serialize_size) return 0;
+    if (!core_initialized || !game_loaded || !R.serialize_size) return 0;
     size_t size = R.serialize_size();
     return size > 0x7fffffff ? 0 : (jint)size;
 }
@@ -425,7 +454,7 @@ Java_com_zakponeck_orangeds_Native_serializeSize(JNIEnv* env, jclass clazz) {
 JNIEXPORT jbyteArray JNICALL
 Java_com_zakponeck_orangeds_Native_serializeState(JNIEnv* env, jclass clazz) {
     (void)clazz;
-    if (!R.serialize_size || !R.serialize) return NULL;
+    if (!core_initialized || !game_loaded || !R.serialize_size || !R.serialize) return NULL;
     size_t size = R.serialize_size();
     if (!size || size > 64 * 1024 * 1024) return NULL;
     void* data = malloc(size);
@@ -440,7 +469,7 @@ Java_com_zakponeck_orangeds_Native_serializeState(JNIEnv* env, jclass clazz) {
 JNIEXPORT jboolean JNICALL
 Java_com_zakponeck_orangeds_Native_unserializeState(JNIEnv* env, jclass clazz, jbyteArray data) {
     (void)clazz;
-    if (!R.unserialize || !data) return JNI_FALSE;
+    if (!core_initialized || !game_loaded || !R.unserialize || !data) return JNI_FALSE;
     jsize len = (*env)->GetArrayLength(env, data);
     void* buf = malloc(len > 0 ? len : 1);
     if (!buf) return JNI_FALSE;

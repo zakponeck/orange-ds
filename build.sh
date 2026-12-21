@@ -38,9 +38,13 @@ cp core/libs/arm64-v8a/libretro.so "$WORK/apk/lib/arm64-v8a/libmelonds.so"
 echo "=== Puente Orange DS arm64-v8a ==="
 "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" \
   --target=aarch64-linux-android26 -O3 -DNDEBUG -fPIC -shared \
+  -march=armv8-a+simd -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections \
   -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
   app/src/main/cpp/orange_ds_bridge.c \
   -o "$WORK/apk/lib/arm64-v8a/liborangeds.so" -ldl -llog -ljnigraphics
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+  --strip-unneeded "$WORK/apk/lib/arm64-v8a/liborangeds.so" || true
 
 # 2) Recursos + manifiesto
 BT="$ANDROID_HOME/build-tools/35.0.0"
@@ -55,7 +59,7 @@ mkdir -p "$WORK/classes"
 find app/src/main/java "$WORK/gen" -name '*.java' > "$WORK/sources.txt"
 # junrar (RAR4/RAR5, licencia UnRAR) + slf4j-api (MIT), en app/libs/
 LIBS="$ROOT/app/libs/junrar-8.1.2.jar:$ROOT/app/libs/slf4j-api-2.0.17.jar"
-javac -encoding UTF-8 -source 17 -target 17 -cp "$PLATFORM:$LIBS" -d "$WORK/classes" @"$WORK/sources.txt"
+javac -encoding UTF-8 -g:none -source 17 -target 17 -cp "$PLATFORM:$LIBS" -d "$WORK/classes" @"$WORK/sources.txt"
 "$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class') "$ROOT/app/libs/junrar-8.1.2.jar" "$ROOT/app/libs/slf4j-api-2.0.17.jar"
 
 # 4) Empaquetar, alinear y firmar

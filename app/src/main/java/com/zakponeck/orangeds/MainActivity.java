@@ -44,7 +44,7 @@ import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-// Orange DS v1.0: biblioteca con portadas, favoritos, recientes, búsqueda
+// Orange DS v1.4: biblioteca con portadas, favoritos, recientes, búsqueda
 // y ajustes por juego. Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md).
 public class MainActivity extends Activity {
     private GridLayout grid;
@@ -56,11 +56,15 @@ public class MainActivity extends Activity {
     private String pendingCoverRom = null;
     private static final long MAX_ROM_BYTES = 1024L * 1024 * 1024;
     private static final long MAX_TOTAL_BYTES = 1536L * 1024 * 1024;
+    // Portadas cacheadas: refrescar/buscar ya no redecodifica cada imagen
+    // ni relee el banner de cada ROM en el hilo de la interfaz.
+    private final android.util.LruCache<String, Bitmap> coverCache =
+            new android.util.LruCache<>(24);
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("orange_ds", MODE_PRIVATE);
-        sortMode = prefs.getInt("sort", 0);
+        sortMode = Math.max(0, Math.min(3, prefs.getInt("sort", 0)));
         romsDir = new File(getFilesDir(), "roms"); romsDir.mkdirs();
         coversDir = new File(getFilesDir(), "covers"); coversDir.mkdirs();
 
@@ -70,7 +74,7 @@ public class MainActivity extends Activity {
         root.setPadding(dp(16), dp(20), dp(16), dp(12));
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS");
+        title.setText("🍊 Orange DS  v1.4");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -87,6 +91,12 @@ public class MainActivity extends Activity {
         search.setTextColor(Color.WHITE);
         search.setHintTextColor(Color.rgb(170, 155, 140));
         search.setSingleLine(true);
+        search.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable searchBg = new GradientDrawable();
+        searchBg.setColor(Color.rgb(43, 30, 20));
+        searchBg.setCornerRadius(dp(12));
+        searchBg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        search.setBackground(searchBg);
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {
@@ -102,7 +112,7 @@ public class MainActivity extends Activity {
         row.setPadding(0, dp(8), 0, dp(4));
         Button add = new Button(this);
         add.setText("➕ Agregar ROM");
-        add.setAllCaps(false);
+        styleMainButton(add);
         add.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -112,7 +122,7 @@ public class MainActivity extends Activity {
         row.addView(add, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         Button sort = new Button(this);
-        sort.setAllCaps(false);
+        styleMainButton(sort);
         Runnable sortLabel = () -> sort.setText("Orden: " + new String[]{
                 "Recientes", "Nombre", "Tamaño", "Favoritos"}[sortMode]);
         sortLabel.run();
@@ -155,6 +165,23 @@ public class MainActivity extends Activity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    private void styleMainButton(Button b) {
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15);
+        b.setMinHeight(dp(48));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(74, 44, 18));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), Color.argb(180, 255, 150, 40));
+        b.setBackground(bg);
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        if (grid != null) refresh(); // columnas según el nuevo ancho
+    }
+
     static String baseNameOf(File f) {
         return f.getName().replaceAll("(?i)\\.nds$", "");
     }
@@ -177,9 +204,12 @@ public class MainActivity extends Activity {
             if (fa != fb) return fa ? -1 : 1;
             return a.getName().compareToIgnoreCase(b.getName());
         };
-        else cmp = (a, b) -> Long.compare(
-                prefs.getLong("played_" + b.getName(), 0),
-                prefs.getLong("played_" + a.getName(), 0));
+        else cmp = (a, b) -> {
+            long pa = prefs.getLong("played_" + a.getName(), 0);
+            long pb = prefs.getLong("played_" + b.getName(), 0);
+            if (pa != pb) return Long.compare(pb, pa);
+            return a.getName().compareToIgnoreCase(b.getName());
+        };
         games.sort(cmp);
 
         countLabel.setText(files.length + (files.length == 1 ? " juego" : " juegos")
@@ -194,7 +224,10 @@ public class MainActivity extends Activity {
             grid.addView(empty);
             return;
         }
-        int cardW = (getResources().getDisplayMetrics().widthPixels - dp(48)) / 2;
+        int widthPx = getResources().getDisplayMetrics().widthPixels;
+        int cols = Math.max(2, Math.min(5, widthPx / dp(180)));
+        grid.setColumnCount(cols);
+        int cardW = (widthPx - dp(32) - cols * dp(8)) / cols;
         for (File f : games) grid.addView(card(f, cardW));
     }
 
@@ -369,8 +402,8 @@ public class MainActivity extends Activity {
         File sav = new File(new File(getFilesDir(), "saves"), base + ".sav");
         File states = new File(getFilesDir(), "states");
         int stateCount = 0;
-        File[] sf = states.listFiles((d, n) -> n.startsWith(base + ".state"));
-        if (sf != null) stateCount = sf.length;
+        for (int i = 1; i <= 3; i++)
+            if (new File(states, base + ".state" + i).exists()) stateCount++;
         String code = "";
         try (RandomAccessFile raf = new RandomAccessFile(rom, "r")) {
             byte[] head = new byte[16];
@@ -393,11 +426,35 @@ public class MainActivity extends Activity {
     /** Portada: imagen elegida > captura del juego > icono interno de la ROM. */
     private Bitmap loadCover(File rom) {
         File custom = new File(coversDir, baseNameOf(rom) + ".png");
-        if (custom.exists()) {
-            Bitmap b = BitmapFactory.decodeFile(custom.getAbsolutePath());
-            if (b != null) return b;
+        String key = rom.getName() + "|" + rom.length() + "|" + rom.lastModified()
+                + "|" + (custom.exists()
+                        ? custom.length() + ":" + custom.lastModified() : "-");
+        Bitmap cached = coverCache.get(key);
+        if (cached != null) return cached;
+        Bitmap b = null;
+        if (custom.exists()) b = decodeBounded(custom.getAbsolutePath(), 512);
+        if (b == null) b = ndsIcon(rom);
+        if (b != null) coverCache.put(key, b);
+        return b;
+    }
+
+    // Decodifica acotando el tamaño: una foto de varios megapíxeles como
+    // portada ya no puede agotar la memoria ni congelar la biblioteca.
+    private Bitmap decodeBounded(String path, int maxPx) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= maxPx
+                    || bounds.outHeight / (sample * 2) >= maxPx) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Exception e) {
+            return null;
         }
-        return ndsIcon(rom);
     }
 
     /** Lee el icono 32x32 del banner de la ROM DS y lo escala como portada. */
@@ -454,13 +511,24 @@ public class MainActivity extends Activity {
             pendingCoverRom = null;
             new Thread(() -> {
                 String msg;
-                try (InputStream in = getContentResolver().openInputStream(uri)) {
-                    Bitmap bmp = BitmapFactory.decodeStream(in);
+                try {
+                    Bitmap bmp = decodeBoundedUri(uri, 512);
                     if (bmp == null) throw new IOException("imagen no válida");
+                    if (bmp.getWidth() > 512 || bmp.getHeight() > 512) {
+                        float k = 512f / Math.max(bmp.getWidth(), bmp.getHeight());
+                        Bitmap scaled = Bitmap.createScaledBitmap(bmp,
+                                Math.max(1, Math.round(bmp.getWidth() * k)),
+                                Math.max(1, Math.round(bmp.getHeight() * k)), true);
+                        if (scaled != bmp) { bmp.recycle(); bmp = scaled; }
+                    }
                     File out = new File(coversDir, baseNameOf(new File(romName)) + ".png");
-                    try (FileOutputStream os = new FileOutputStream(out)) {
+                    File tmp = new File(out.getAbsolutePath() + ".tmp");
+                    try (FileOutputStream os = new FileOutputStream(tmp)) {
                         bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
                     }
+                    bmp.recycle();
+                    if (!tmp.renameTo(out)) { tmp.delete(); throw new IOException("rename"); }
+                    coverCache.evictAll();
                     msg = "Portada cambiada";
                 } catch (Exception e) {
                     msg = "No se pudo poner la portada";
@@ -500,6 +568,23 @@ public class MainActivity extends Activity {
         }, "import-rom").start();
     }
 
+    private Bitmap decodeBoundedUri(Uri uri, int maxPx) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            BitmapFactory.decodeStream(in, null, bounds);
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int sample = 1;
+        while (bounds.outWidth / (sample * 2) >= maxPx
+                || bounds.outHeight / (sample * 2) >= maxPx) sample *= 2;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            return BitmapFactory.decodeStream(in, null, opts);
+        }
+    }
+
     private String friendlyError(Exception e, String fileName) {
         String s = String.valueOf(e.getMessage());
         if (s.contains("contraseña") || s.toLowerCase().contains("password")
@@ -520,7 +605,8 @@ public class MainActivity extends Activity {
         if (lower.endsWith(".nds")) {
             File out = destFile(name);
             try (InputStream in = getContentResolver().openInputStream(uri)) {
-                copyCapped(in, out, MAX_ROM_BYTES);
+                if (in == null) throw new IOException("no se pudo abrir el archivo");
+                copyCapped(in, out, MAX_ROM_BYTES, 512);
             }
             return Arrays.asList(out.getName());
         }
@@ -530,6 +616,7 @@ public class MainActivity extends Activity {
 
     private List<String> importZip(Uri uri) throws Exception {
         List<String> added = new ArrayList<>();
+        java.util.Set<String> usedNames = new java.util.HashSet<>();
         long total = 0;
         try (InputStream raw = getContentResolver().openInputStream(uri);
              ZipInputStream zin = new ZipInputStream(raw)) {
@@ -537,13 +624,14 @@ public class MainActivity extends Activity {
             while ((entry = zin.getNextEntry()) != null) {
                 String entryName = entry.getName();
                 if (entry.isDirectory() || !entryName.toLowerCase().endsWith(".nds")) continue;
-                File out = destFile(baseName(entryName));
-                long n = copyCapped(zin, out, MAX_ROM_BYTES);
-                total += n;
-                if (total > MAX_TOTAL_BYTES) {
-                    out.delete();
+                if (entry.getSize() > MAX_ROM_BYTES
+                        || (entry.getSize() > 0 && total + entry.getSize() > MAX_TOTAL_BYTES))
                     throw new IOException("archivo demasiado grande (sin .nds válida)");
-                }
+                File out = destFileUnique(baseName(entryName), usedNames);
+                long n = copyCapped(zin, out, MAX_ROM_BYTES, 512);
+                total += n;
+                if (total > MAX_TOTAL_BYTES)
+                    throw new IOException("archivo demasiado grande (sin .nds válida)");
                 added.add(out.getName());
             }
         }
@@ -559,6 +647,7 @@ public class MainActivity extends Activity {
                 copyCapped(in, tmp, MAX_TOTAL_BYTES);
             }
             List<String> added = new ArrayList<>();
+            java.util.Set<String> usedNames = new java.util.HashSet<>();
             long total = 0;
             ArchiveOptions opts = ArchiveOptions.builder()
                     .maxDictionarySize(512L * 1024 * 1024)
@@ -572,21 +661,27 @@ public class MainActivity extends Activity {
                     if (header.isDirectory() || entryName == null
                             || !entryName.toLowerCase().endsWith(".nds")) continue;
                     if (header.isEncrypted()) throw new IOException("el RAR tiene contraseña");
-                    if (header.getFullUnpackSize() > MAX_ROM_BYTES) {
+                    if (header.getFullUnpackSize() > MAX_ROM_BYTES
+                            || total + header.getFullUnpackSize() > MAX_TOTAL_BYTES) {
                         throw new IOException("la .nds del RAR es demasiado grande (sin .nds válida)");
                     }
-                    File out = destFile(baseName(entryName.replace('\\', '/')));
-                    try (OutputStream os = new FileOutputStream(out)) {
+                    File out = destFileUnique(baseName(entryName.replace('\\', '/')), usedNames);
+                    File tmpOut = new File(out.getAbsolutePath() + ".tmp");
+                    try (OutputStream os = new FileOutputStream(tmpOut)) {
                         archive.extractFile(header, os);
                     } catch (Exception e) {
-                        out.delete();
+                        tmpOut.delete();
                         throw e;
                     }
-                    total += out.length();
-                    if (total > MAX_TOTAL_BYTES) {
-                        out.delete();
-                        throw new IOException("archivo demasiado grande (sin .nds válida)");
+                    if (tmpOut.length() < 512) {
+                        tmpOut.delete();
+                        throw new IOException("la .nds del RAR está vacía o dañada (sin .nds válida)");
                     }
+                    if (!tmpOut.renameTo(out)) {
+                        tmpOut.delete();
+                        throw new IOException("no se pudo guardar la ROM");
+                    }
+                    total += out.length();
                     added.add(out.getName());
                 }
             }
@@ -608,23 +703,49 @@ public class MainActivity extends Activity {
         return new File(romsDir, clean);
     }
 
+    // Dentro de un mismo .zip/.rar, dos ROMs con el mismo nombre ya no se
+    // pisan entre sí: la segunda entra como «nombre (2).nds».
+    private File destFileUnique(String name, java.util.Set<String> usedNames) {
+        File out = destFile(name);
+        if (usedNames.add(out.getName().toLowerCase(Locale.ROOT))) return out;
+        String base = baseNameOf(out);
+        for (int i = 2; ; i++) {
+            File cand = new File(romsDir, base + "_(" + i + ").nds");
+            if (usedNames.add(cand.getName().toLowerCase(Locale.ROOT))) return cand;
+        }
+    }
+
     private long copyCapped(InputStream in, File out, long cap) throws IOException {
+        return copyCapped(in, out, cap, 0);
+    }
+
+    // Copia a un temporal y renombra al final: si la importación falla o se
+    // corta, no queda una ROM a medias en la biblioteca ni se pierde la que
+    // ya había con ese nombre.
+    private long copyCapped(InputStream in, File out, long cap, long minBytes)
+            throws IOException {
+        File tmp = new File(out.getAbsolutePath() + ".tmp");
         long total = 0;
-        try (OutputStream os = new FileOutputStream(out)) {
+        try (FileOutputStream os = new FileOutputStream(tmp)) {
             byte[] buf = new byte[131072];
             int n;
             while ((n = in.read(buf)) > 0) {
                 total += n;
-                if (total > cap) {
-                    os.close();
-                    out.delete();
-                    throw new IOException("archivo demasiado grande");
-                }
+                if (total > cap) throw new IOException("archivo demasiado grande");
                 os.write(buf, 0, n);
             }
+            os.getFD().sync();
         } catch (IOException e) {
-            if (out.exists() && total == 0) out.delete();
+            tmp.delete();
             throw e;
+        }
+        if (total < minBytes) {
+            tmp.delete();
+            throw new IOException("la .nds está vacía o dañada (sin .nds válida)");
+        }
+        if (!tmp.renameTo(out)) {
+            tmp.delete();
+            throw new IOException("no se pudo guardar el archivo");
         }
         return total;
     }

@@ -1,7 +1,17 @@
 # Orange DS
 
 Emulador de Nintendo DS para el realme C75 de Brandon, estilo Orange GBA.
-La v1.3 mueve las pantallas superior e inferior **por separado**, cada
+La v1.4 es pulido de estabilidad y rendimiento: partida `.sav` atómica con
+respaldo periódico si cambió, audio cúbico con corrección más fina en
+bajones y sin trozos viejos al pausar/cambiar velocidad, frameskip
+automático por costo sostenido (un pico suelto ya no salta), botones que
+no quedan pegados ni fuera de pantalla, stylus que se sujeta en el borde,
+pellizco de pantallas sin salto al soltar un dedo, biblioteca con portadas
+cacheadas/acotadas y columnas según ancho, importación atómica que no deja
+ROMs a medias ni pisa duplicadas del mismo .zip/.rar, y ajustes agrupados
+por secciones. Instala encima de v1.3 conservando partidas, estados y
+preferencias. Sobre la v1.3, que mueve las pantallas superior e inferior
+**por separado**, cada
 una con su propio tamaño (40–180%): en ⚙ hay «Mover pantalla superior»
 y «Mover pantalla inferior», tamaños independientes y, en edición, tocar
 la otra pantalla la elige sin salir. Posición/tamaño se guardan por
