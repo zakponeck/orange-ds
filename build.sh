@@ -53,8 +53,10 @@ PLATFORM="$ANDROID_HOME/platforms/android-35/android.jar"
 # 3) Java -> dex
 mkdir -p "$WORK/classes"
 find app/src/main/java "$WORK/gen" -name '*.java' > "$WORK/sources.txt"
-javac -encoding UTF-8 -source 17 -target 17 -cp "$PLATFORM" -d "$WORK/classes" @"$WORK/sources.txt"
-"$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class')
+# junrar (RAR4/RAR5, licencia UnRAR) + slf4j-api (MIT), en app/libs/
+LIBS="$ROOT/app/libs/junrar-8.1.2.jar:$ROOT/app/libs/slf4j-api-2.0.17.jar"
+javac -encoding UTF-8 -source 17 -target 17 -cp "$PLATFORM:$LIBS" -d "$WORK/classes" @"$WORK/sources.txt"
+"$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class') "$ROOT/app/libs/junrar-8.1.2.jar" "$ROOT/app/libs/slf4j-api-2.0.17.jar"
 
 # 4) Empaquetar, alinear y firmar
 cp "$WORK/unsigned.apk" "$WORK/orange.apk"

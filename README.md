@@ -1,7 +1,7 @@
 # Orange DS
 
 Emulador de Nintendo DS en construcción para el realme C75 de Brandon, estilo
-Orange GBA. La v0.2 corrige color y audio del prototipo y agrega frameskip.
+Orange GBA. La v0.3 agrega importación de ROMs comprimidas en .zip y .rar.
 
 ## Qué trae
 
@@ -12,12 +12,15 @@ Orange GBA. La v0.2 corrige color y audio del prototipo y agrega frameskip.
 - Audio remuestreado correctamente de 32768 Hz a 48000 Hz.
 - Dos pantallas apiladas, pantalla inferior táctil, controles compactos
   multitáctil (cruceta, A/B/X/Y, L/R, SELECT/START), menú ⚙ y guardado `.sav`.
-- Sin juegos ni archivos de Nintendo incluidos: agrega tu ROM `.nds`.
+- Sin juegos ni archivos de Nintendo incluidos: agrega tu ROM `.nds`,
+  o un `.zip`/`.rar` (RAR4 y RAR5, sin contraseña) que la contenga; se
+  descomprime sola a la biblioteca. Si el archivo trae varias `.nds`,
+  se agregan todas.
 
 ## Cómo probar
 
 1. Instala el APK (solo arm64-v8a; el JIT de melonDS es de 64 bits).
-2. Agrega una ROM `.nds` 2D (p. ej. tipo Pokémon) y anota los FPS.
+2. Agrega una ROM `.nds` (o su `.zip`/`.rar`) 2D y anota los FPS.
 3. Agrega una ROM 3D pesada y anota los FPS.
 4. Con esos números se decide si vale la pena la app completa.
 

@@ -19,3 +19,12 @@
   de melonDS no los requiere.
 - Nintendo DS es marca de Nintendo; Orange DS es un proyecto independiente
   sin afiliación.
+
+- **junrar 8.1.2** (`app/libs/junrar-8.1.2.jar`, de
+  https://github.com/junrar/junrar): extracción RAR4/RAR5 en Java puro,
+  bajo la **licencia UnRAR** de Alexander Roshal (uso libre para manejar
+  archivos RAR; no puede usarse para recrear el algoritmo de compresión
+  RAR ni desarrollar un archivador compatible con WinRAR). Licencia
+  completa en el APK como `assets/LICENSE-junrar.txt`.
+- **slf4j-api 2.0.17** (`app/libs/slf4j-api-2.0.17.jar`, dependencia de
+  junrar): **MIT**. Licencia en el APK como `assets/LICENSE-slf4j.txt`.
