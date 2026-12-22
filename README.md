@@ -1,13 +1,14 @@
 # Orange DS
 
 Emulador de Nintendo DS/DSi para el realme C75 de Brandon, estilo Orange GBA.
-La **v2.1** pule la v2.0 con la misma firma e instalación encima,
-conservando partidas, estados y preferencias: tema Orange propio en
-biblioteca/ajustes/diálogos, botones de menú de 52 dp y de diálogo de
-48 dp, textos completos y legibles, Atrás seguro en biblioteca y juego,
-controles superiores/SELECT/START de 48 dp, estados accesibles,
-caché de portadas acotada por memoria y menos despertares en pausa.
-También corrige el nombre base de `.sav`/estados para ROM `.dsi`/`.ids`.
+La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
+instalación encima: MP4 de 10 s (video H.264 sin audio), pantalla
+externa/TV por Presentation API (superior o ambas), escalado de
+presentación 1x/2x/3x, protección por calor/batería con temperatura en
+HUD y salto automático más agresivo, notas/guía offline por juego con
+importación .txt, sincronización del respaldo ZIP por WebDAV,
+RetroAchievements (perfil/recientes por API oficial) y editor hex de
+`.sav` con búsqueda y respaldo fechado antes de escribir.
 
 ## Qué trae v2.0
 
@@ -46,13 +47,23 @@ También corrige el nombre base de `.sav`/estados para ROM `.dsi`/`.ids`.
   lo negocia. No es Nintendo WFC ni juego en línea por internet.
 - **Slot GBA**: asignar un `.gba` (suelto o dentro de ZIP/RAR/7z) como cartucho
   de la ranura 2 para juegos DS compatibles.
-- **Capturas**: PNG en `Imágenes/Orange DS` y GIF animado de unos 5 segundos.
+- **Capturas**: PNG en `Imágenes/Orange DS`, GIF animado de unos 5 segundos
+  y MP4 de 10 s en `Películas/Orange DS` (video sin audio).
+- **TV externa**: Presentation API para pantalla secundaria/TV, solo
+  superior o ambas pantallas, si Android la detecta.
+- **Notas/guía**: notas y checklist offline por juego, importación .txt.
+- **WebDAV**: subir/bajar el respaldo ZIP del juego; al bajar se guarda
+  antes un respaldo local fechado.
+- **RetroAchievements**: perfil y logros recientes por API oficial.
+- **Editor .sav**: vista hex, búsqueda de patrón y escritura con respaldo.
 
 ## Límites honestos
 
 - El renderer incluido es software a 1x; esta compilación Android no trae
-  OpenGL, así que no se promete resolución interna mayor. Los filtros LCD/CRT
-  son de presentación en pantalla.
+  OpenGL/resolución interna porque el puente libretro propio no implementa
+  hardware rendering. El escalado 1x/2x/3x y filtros LCD/CRT son de presentación.
+- RetroAchievements no desbloquea logros en juego: el núcleo no trae rcheevos.
+- Wi-Fi online/WFC no va: NiFi local sí; melonAP necesita libslirp/pcap no compilado.
 - DSi necesita archivos de sistema propios del usuario y este núcleo no
   soporta estados guardados/rebobinar en DSi.
 - Wi-Fi es local, depende de la red y del juego; no revive Nintendo WFC.

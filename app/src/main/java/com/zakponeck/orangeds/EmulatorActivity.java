@@ -2,6 +2,7 @@ package com.zakponeck.orangeds;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Presentation;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -24,6 +25,10 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
@@ -31,6 +36,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Process;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.MediaStore;
@@ -38,6 +44,8 @@ import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Display;
+import android.hardware.display.DisplayManager;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -67,7 +75,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -155,6 +163,16 @@ public class EmulatorActivity extends Activity {
     private volatile boolean rewindOn;
     private volatile boolean micReal;
     private volatile boolean gamepadSwap;
+    private volatile int presentationScale = 1;
+    private volatile boolean thermalGuard = true;
+    private volatile int tvMode = 0;
+    private volatile int batteryTempTenths = -1;
+    private volatile boolean batteryCharging = false;
+    private volatile int thermalStatus = -1;
+    private volatile boolean thermalLimited = false;
+    private volatile long lastThermalCheckMs = 0;
+    private TvPresentation tvPresentation;
+    private volatile long lastTvFrameMs = 0;
     private String cheatsPref = "";
     private String gbaPath = "";
     private String gbaName = "";
@@ -230,6 +248,10 @@ public class EmulatorActivity extends Activity {
     private final List<Bitmap> gifFrames = new ArrayList<>();
     private volatile long gifStartMs = 0;
     private volatile long lastGifCaptureMs = 0;
+    private volatile boolean mp4Recording = false;
+    private final List<Bitmap> mp4Frames = new ArrayList<>();
+    private volatile long mp4StartMs = 0;
+    private volatile long lastMp4CaptureMs = 0;
 
     // Remapeo de mando
     private String remapCaptureAction = null;
@@ -427,6 +449,9 @@ public class EmulatorActivity extends Activity {
         rewindOn = prefs.getBoolean(gamePrefix + "rewind", false);
         micReal = prefs.getBoolean(gamePrefix + "mic_real", false);
         gamepadSwap = prefs.getBoolean(gamePrefix + "gamepad_swap", false);
+        presentationScale = clampInt(prefs.getInt(gamePrefix + "presentation_scale", 1), 1, 3);
+        thermalGuard = prefs.getBoolean(gamePrefix + "thermal_guard", true);
+        tvMode = clampInt(prefs.getInt(gamePrefix + "tv_mode", 0), 0, 2);
         cheatsPref = prefs.getString(gamePrefix + "cheats", "");
         if (cheatsPref == null) cheatsPref = "";
         gbaPath = prefs.getString(gamePrefix + "gba_path", "");
@@ -1242,6 +1267,14 @@ public class EmulatorActivity extends Activity {
                 int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
                 int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
                 batteryPct = (level >= 0 && scale > 0) ? level * 100 / scale : -1;
+                batteryTempTenths = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                batteryCharging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                        || status == BatteryManager.BATTERY_STATUS_FULL;
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) thermalStatus = pm.getCurrentThermalStatus();
             }
         } catch (Exception ignored) {}
     }
@@ -1735,6 +1768,304 @@ public class EmulatorActivity extends Activity {
         }, "gif-encode").start();
     }
 
+
+    // ---- MP4 10 s (video H.264, sin audio) ----
+    private void startMp4() {
+        if (mp4Recording) { toast("Ya se está grabando un MP4"); return; }
+        synchronized (mp4Frames) { mp4Frames.clear(); }
+        mp4Recording = true; mp4StartMs = 0; lastMp4CaptureMs = 0;
+        toast("Grabando MP4 de 10 s…");
+    }
+    private void maybeCaptureMp4Frame() {
+        if (!mp4Recording) return;
+        long now = System.currentTimeMillis();
+        if (mp4StartMs == 0) mp4StartMs = now;
+        if (now - mp4StartMs >= 10000) { finishMp4(); return; }
+        if (now - lastMp4CaptureMs < 66) return;
+        lastMp4CaptureMs = now;
+        try {
+            Bitmap crop = cropFrontBitmap();
+            Bitmap scaled = Bitmap.createScaledBitmap(crop, 512, 384, true);
+            crop.recycle();
+            synchronized (mp4Frames) {
+                if (mp4Frames.size() < 150) mp4Frames.add(scaled); else scaled.recycle();
+            }
+        } catch (Exception ignored) {}
+    }
+    private void finishMp4() {
+        if (!mp4Recording) return;
+        mp4Recording = false;
+        List<Bitmap> frames;
+        synchronized (mp4Frames) { frames = new ArrayList<>(mp4Frames); mp4Frames.clear(); }
+        if (frames.size() < 2) {
+            for (Bitmap b : frames) b.recycle();
+            runOnUiThread(() -> toast("MP4 cancelado (muy corto)"));
+            return;
+        }
+        new Thread(() -> {
+            String msg;
+            File tmp = new File(getCacheDir(), "orange-ds-" + System.currentTimeMillis() + ".mp4");
+            try {
+                encodeMp4(frames, tmp);
+                byte[] data = new byte[(int) tmp.length()];
+                try (FileInputStream in = new FileInputStream(tmp)) {
+                    int off = 0;
+                    while (off < data.length) {
+                        int n = in.read(data, off, data.length - off);
+                        if (n <= 0) break;
+                        off += n;
+                    }
+                }
+                msg = saveVideoToGallery(data, stampName(".mp4"))
+                        ? "MP4 guardado en Películas/Orange DS" : "No se pudo guardar el MP4";
+            } catch (Exception e) {
+                msg = "No se pudo grabar el MP4: " + e.getMessage();
+            } finally {
+                tmp.delete();
+                for (Bitmap b : frames) b.recycle();
+            }
+            final String m = msg;
+            runOnUiThread(() -> toast(m));
+        }, "mp4-encode").start();
+    }
+    private boolean saveVideoToGallery(byte[] data, String name) {
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+            values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+            Uri collection;
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.put(MediaStore.Video.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_MOVIES + "/Orange DS");
+                values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_MOVIES), "Orange DS");
+                dir.mkdirs();
+                values.put(MediaStore.Video.Media.DATA, new File(dir, name).getAbsolutePath());
+                collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            }
+            Uri uri = getContentResolver().insert(collection, values);
+            if (uri == null) return false;
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null) return false;
+                os.write(data);
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Video.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+            }
+            return true;
+        } catch (Exception e) { return false; }
+    }
+    private void encodeMp4(List<Bitmap> frames, File out) throws Exception {
+        final int w = 512, h = 384, fps = 15;
+        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 2500000);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        MediaMuxer muxer = null;
+        try {
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            codec.start();
+            muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int track = -1; boolean muxerStarted = false;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            int[] pixels = new int[w * h];
+            byte[] yuv = new byte[w * h * 3 / 2];
+            for (int i = 0; i <= frames.size(); i++) {
+                boolean eos = i == frames.size();
+                int inIdx = codec.dequeueInputBuffer(10000);
+                if (inIdx >= 0) {
+                    java.nio.ByteBuffer in = codec.getInputBuffer(inIdx);
+                    if (in != null) {
+                        in.clear();
+                        if (!eos) {
+                            frames.get(i).getPixels(pixels, 0, w, 0, 0, w, h);
+                            argbToNv12(pixels, yuv, w, h);
+                            in.put(yuv);
+                        }
+                    }
+                    codec.queueInputBuffer(inIdx, 0, eos ? 0 : yuv.length,
+                            i * 1000000L / fps,
+                            eos ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
+                }
+                while (true) {
+                    int outIdx = codec.dequeueOutputBuffer(info, eos ? 10000 : 0);
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        track = muxer.addTrack(codec.getOutputFormat());
+                        muxer.start(); muxerStarted = true;
+                    } else if (outIdx >= 0) {
+                        java.nio.ByteBuffer encoded = codec.getOutputBuffer(outIdx);
+                        if (encoded != null && info.size > 0 && muxerStarted
+                                && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            encoded.position(info.offset);
+                            encoded.limit(info.offset + info.size);
+                            muxer.writeSampleData(track, encoded, info);
+                        }
+                        boolean done = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                        codec.releaseOutputBuffer(outIdx, false);
+                        if (done) break;
+                    } else break;
+                }
+                if (eos) break;
+            }
+            if (!muxerStarted) throw new Exception("codificador sin salida");
+        } finally {
+            try { codec.stop(); } catch (Exception ignored) {}
+            codec.release();
+            if (muxer != null) {
+                try { muxer.stop(); } catch (Exception ignored) {}
+                muxer.release();
+            }
+        }
+    }
+    private static void argbToNv12(int[] argb, byte[] yuv, int w, int h) {
+        int frameSize = w * h, yIndex = 0, uvIndex = frameSize;
+        for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+            int c = argb[j * w + i];
+            int r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+            int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            yuv[yIndex++] = (byte) Math.max(0, Math.min(255, y));
+            if ((j & 1) == 0 && (i & 1) == 0) {
+                int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                yuv[uvIndex++] = (byte) Math.max(0, Math.min(255, u));
+                yuv[uvIndex++] = (byte) Math.max(0, Math.min(255, v));
+            }
+        }
+    }
+    // ---- Pantalla externa / TV ----
+    private class TvPresentation extends Presentation {
+        private final ImageView image;
+        private Bitmap shown;
+        TvPresentation(Context context, Display display) {
+            super(context, display);
+            image = new ImageView(context);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            image.setBackgroundColor(Color.BLACK);
+            image.setContentDescription("Orange DS en pantalla externa");
+            setContentView(image);
+        }
+        void showFrame(Bitmap bmp) {
+            Bitmap old = shown; shown = bmp; image.setImageBitmap(bmp);
+            if (old != null && old != bmp) old.recycle();
+        }
+        @Override public void onStop() {
+            if (shown != null) { shown.recycle(); shown = null; }
+            super.onStop();
+        }
+    }
+    private void updateTvPresentation() {
+        runOnUiThread(() -> {
+            if (tvMode == 0) { stopTvPresentation(); return; }
+            try {
+                DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+                Display[] displays = dm == null ? new Display[0]
+                        : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+                if (displays.length == 0) {
+                    stopTvPresentation(); toast("Sin pantalla externa/TV detectada"); return;
+                }
+                if (tvPresentation != null && tvPresentation.getDisplay().getDisplayId()
+                        == displays[0].getDisplayId()) return;
+                stopTvPresentation();
+                tvPresentation = new TvPresentation(this, displays[0]);
+                tvPresentation.show();
+                toast("Orange DS en pantalla externa");
+            } catch (Exception e) {
+                stopTvPresentation(); toast("No se pudo usar la pantalla externa");
+            }
+        });
+    }
+    private void stopTvPresentation() {
+        if (tvPresentation != null) {
+            try { tvPresentation.dismiss(); } catch (Exception ignored) {}
+            tvPresentation = null;
+        }
+    }
+    private void maybeUpdateTvFrame() {
+        if (tvMode == 0 || tvPresentation == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastTvFrameMs < 100) return;
+        lastTvFrameMs = now;
+        try {
+            Bitmap crop = cropFrontBitmap();
+            Bitmap out = crop;
+            if (tvMode == 1 && screenMode == 0) {
+                int half = 1 - bottomHalfIndex();
+                out = Bitmap.createBitmap(crop, 0, half * crop.getHeight() / 2,
+                        crop.getWidth(), crop.getHeight() / 2);
+                crop.recycle();
+            }
+            final Bitmap frame = out;
+            runOnUiThread(() -> {
+                if (tvPresentation != null) tvPresentation.showFrame(frame);
+                else frame.recycle();
+            });
+        } catch (Exception ignored) {}
+    }
+    private void maybeCheckThermal() {
+        long now = System.currentTimeMillis();
+        if (now - lastThermalCheckMs < 5000) return;
+        lastThermalCheckMs = now;
+        updateBattery();
+        boolean hot = thermalStatus >= 3 || batteryTempTenths >= 450;
+        boolean lowBattery = batteryPct >= 0 && batteryPct <= 15 && !batteryCharging;
+        boolean limited = thermalGuard && (hot || lowBattery);
+        if (limited != thermalLimited) {
+            thermalLimited = limited;
+            if (limited) runOnUiThread(() -> toast(
+                    "Protección por calor/batería: salto automático más agresivo"));
+        }
+    }
+    private void notesDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        EditText notes = new EditText(this);
+        notes.setText(prefs.getString("notes_" + romName, ""));
+        notes.setTextColor(Color.WHITE);
+        notes.setTextSize(15);
+        notes.setMinHeight(dp(180));
+        notes.setGravity(Gravity.TOP | Gravity.START);
+        notes.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(43, 30, 20));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        notes.setBackground(bg);
+        box.addView(notes);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("📝 Notas y guía offline")
+                .setView(scroll)
+                .setPositiveButton("Guardar", (d, w) -> {
+                    prefs.edit().putString("notes_" + romName,
+                            notes.getText().toString()).apply();
+                    toast("Notas guardadas");
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+    private void onlineInfoDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("🌐 Wi-Fi / online")
+                .setMessage("Sí: multijugador local NiFi por UDP broadcast en la misma red "
+                        + "(puerto 7064) si activas Wi-Fi local.\n\n"
+                        + "No: Nintendo WFC ni online por internet. El punto de acceso "
+                        + "melonAP de melonDS necesita libslirp/pcap, que esta ruta "
+                        + "libretro Android no compila; sin eso no hay DHCP/DNS/IP "
+                        + "para servicios compatibles. No se finge online.")
+                .setPositiveButton("Entendido", null)
+                .show();
+    }
+
     // Codificador GIF89a propio: paleta uniforme 3-3-2 + LZW.
     private static class GifEncoder {
         static byte[] encode(List<Bitmap> frames, int delayCs) throws Exception {
@@ -2046,6 +2377,7 @@ public class EmulatorActivity extends Activity {
     }
 
     private int maxAutoSkip() {
+        if (thermalGuard && thermalLimited) return 3;
         switch (profile) {
             case 0: return 3;  // rendimiento
             case 1: return 2;  // equilibrado
@@ -2177,6 +2509,9 @@ public class EmulatorActivity extends Activity {
             frameIndex++;
             maybeCaptureRewind();
             maybeCaptureGifFrame();
+            maybeCaptureMp4Frame();
+            maybeUpdateTvFrame();
+            maybeCheckThermal();
 
             if (!skip) coreNsEma += (coreNs - coreNsEma) * 0.35;
             if (frameskipMode < 0 && !skip) {
@@ -2201,12 +2536,16 @@ public class EmulatorActivity extends Activity {
                 if (batteryHud && batteryPct >= 0)
                     hud.append(" · 🔋").append(batteryPct).append('%');
                 if (gifRecording) hud.append(" · ●GIF");
+                if (mp4Recording) hud.append(" · ●MP4");
+                if (batteryTempTenths > 0)
+                    hud.append(String.format(Locale.US, " · %.1f°C", batteryTempTenths / 10.0));
+                if (thermalLimited) hud.append(" · calor: salto auto");
                 hudText = hud.toString();
                 coreFrames = 0;
                 displayedFrames = 0;
                 fpsStart = now;
                 if (++hudTicks % 10 == 0) updateBattery();
-                if (showFps || batteryHud || gifRecording)
+                if (showFps || batteryHud || gifRecording || mp4Recording)
                     gameView.postInvalidate();
             }
 
@@ -2434,6 +2773,8 @@ public class EmulatorActivity extends Activity {
         Button rewind10Btn = settingsBtn(box, v -> rewindSeconds(10));
         Button shotBtn = settingsBtn(box, v -> captureScreenshot());
         Button gifBtn = settingsBtn(box, v -> startGif());
+        Button mp4Btn = settingsBtn(box, v -> startMp4());
+        Button notesBtn = settingsBtn(box, v -> notesDialog());
         Button coverBtn = settingsBtn(box, v -> captureCover());
         Button playtimeBtn = settingsBtn(box, null);
         Button cheatsBtn = settingsBtn(box, v -> cheatsDialog());
@@ -2453,6 +2794,9 @@ public class EmulatorActivity extends Activity {
         Button stylusZoomBtn = settingsBtn(box, null);
         Button fpsBtn = settingsBtn(box, null);
         Button batteryBtn = settingsBtn(box, null);
+        Button presentationBtn = settingsBtn(box, null);
+        Button tvBtn = settingsBtn(box, null);
+        Button thermalBtn = settingsBtn(box, null);
 
         box.addView(sectionLabel("CONTROLES"));
         Button moveBtn = settingsBtn(box, null);
@@ -2477,7 +2821,8 @@ public class EmulatorActivity extends Activity {
         Button threadedBtn = settingsBtn(box, null);
         TextView rendererNote = new TextView(this);
         rendererNote.setText("Renderer software 1x (256x192 por pantalla). "
-                + "Sin OpenGL ni resolución interna: el filtro es de pantalla.");
+                + "Sin OpenGL ni resolución interna en esta ruta libretro: "
+                + "el escalado/filtro es de presentación.");
         rendererNote.setTextColor(Color.rgb(200, 180, 160));
         rendererNote.setTextSize(13);
         rendererNote.setLineSpacing(0, 1.2f);
@@ -2492,6 +2837,7 @@ public class EmulatorActivity extends Activity {
         Button languageBtn = settingsBtn(box, null);
         Button macBtn = settingsBtn(box, null);
         Button wifiBtn = settingsBtn(box, null);
+        Button onlineBtn = settingsBtn(box, v -> onlineInfoDialog());
         Button gbaBtn = settingsBtn(box, null);
 
         box.addView(sectionLabel("JUEGO"));
@@ -2504,6 +2850,9 @@ public class EmulatorActivity extends Activity {
         rewind10Btn.setText("⏪⏪ Rebobinar 10 s");
         shotBtn.setText("📸 Captura PNG (Imágenes/Orange DS)");
         gifBtn.setText("🎞 Grabar GIF de 5 s");
+        mp4Btn.setText("🎬 Grabar MP4 de 10 s (video, sin audio)");
+        notesBtn.setText("📝 Notas y guía offline");
+        onlineBtn.setText("🌐 Wi-Fi / online: qué sí y qué no");
         coverBtn.setText("🖼 Usar esta pantalla como portada");
         macroRunBtn.setText("▶ Ejecutar macro (botón M▶)");
         macroEditBtn.setText("✏ Editar macro…");
@@ -2541,6 +2890,14 @@ public class EmulatorActivity extends Activity {
             fpsBtn.setText("Contador FPS: " + (showFps ? "Visible" : "Oculto"));
             batteryBtn.setText("Batería en pantalla: " + onOff(batteryHud)
                     + (batteryPct >= 0 ? " (" + batteryPct + "%)" : ""));
+            presentationBtn.setText("Escalado de presentación: " + presentationScale + "x"
+                    + (presentationScale == 1 ? " nítido" : " suave") + " (núcleo software 1x)");
+            tvBtn.setText("Pantalla externa / TV: "
+                    + new String[]{"Apagada", "Solo superior", "Ambas pantallas"}[tvMode]);
+            thermalBtn.setText("Protección por calor/batería: " + onOff(thermalGuard)
+                    + (batteryTempTenths > 0
+                        ? String.format(Locale.US, " (%.1f°C)", batteryTempTenths / 10.0) : "")
+                    + (thermalLimited ? " · limitando salto" : ""));
             sizeBtn.setText("Tamaño de botones: "
                     + new String[]{"Chico", "Mediano", "Grande"}[ctrlScale]);
             alphaBtn.setText("Opacidad de botones: " + Math.round(ctrlAlpha * 100) + "%");
@@ -2652,6 +3009,22 @@ public class EmulatorActivity extends Activity {
                     .putBoolean("battery_hud", batteryHud).apply();
             updateBattery();
             refresh.run(); gameView.postInvalidate();
+        });
+        presentationBtn.setOnClickListener(v -> {
+            presentationScale = presentationScale >= 3 ? 1 : presentationScale + 1;
+            prefs.edit().putInt(gamePrefix + "presentation_scale", presentationScale).apply();
+            refresh.run(); gameView.postInvalidate();
+        });
+        tvBtn.setOnClickListener(v -> {
+            tvMode = (tvMode + 1) % 3;
+            prefs.edit().putInt(gamePrefix + "tv_mode", tvMode).apply();
+            updateTvPresentation(); refresh.run();
+        });
+        thermalBtn.setOnClickListener(v -> {
+            thermalGuard = !thermalGuard;
+            prefs.edit().putBoolean(gamePrefix + "thermal_guard", thermalGuard).apply();
+            if (!thermalGuard) thermalLimited = false;
+            updateBattery(); refresh.run();
         });
         sizeBtn.setOnClickListener(v -> {
             ctrlScale = (ctrlScale + 1) % 3;
@@ -3096,6 +3469,8 @@ public class EmulatorActivity extends Activity {
             try { multicastLock.release(); } catch (Exception ignored) {}
         }
         if (gifRecording) finishGif();
+        if (mp4Recording) finishMp4();
+        stopTvPresentation();
         saveRam();
         if (autoState && running && coreAlive && !statesDisabled())
             saveState(".autostate", null);
@@ -3108,6 +3483,7 @@ public class EmulatorActivity extends Activity {
         hideSystemBars();
         if (micReal && running) startMic();
         applyWifiLock();
+        updateTvPresentation();
     }
 
     @Override protected void onDestroy() {
@@ -3122,6 +3498,14 @@ public class EmulatorActivity extends Activity {
                 gifFrames.clear();
             }
         }
+        if (mp4Recording) {
+            mp4Recording = false;
+            synchronized (mp4Frames) {
+                for (Bitmap b : mp4Frames) b.recycle();
+                mp4Frames.clear();
+            }
+        }
+        stopTvPresentation();
         persistPlaytime();
         if (multicastLock != null && multicastLock.isHeld()) {
             try { multicastLock.release(); } catch (Exception ignored) {}
@@ -3248,8 +3632,8 @@ public class EmulatorActivity extends Activity {
             int cw = getWidth(), ch = getHeight();
             canvas.drawColor(Color.rgb(16, 10, 6));
             int w = frameW, h = frameH;
-            paint.setFilterBitmap(filter != 0);
-            paint.setAntiAlias(filter != 0);
+            paint.setFilterBitmap(filter != 0 || presentationScale > 1);
+            paint.setAntiAlias(filter != 0 || presentationScale > 1);
 
             if (screenMode == 0) {
                 Rect top = panelRect(0, cw, ch, w, h);

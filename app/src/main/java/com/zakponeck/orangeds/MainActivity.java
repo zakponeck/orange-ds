@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -55,7 +56,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -84,6 +85,7 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT_BACKUP = 6;
     private static final int REQ_GBA_SLOT = 7;
     private static final int REQ_SYSTEM_FILES = 8;
+    private static final int REQ_GUIDE = 9;
     // Únicos nombres aceptados en files/system (los aporta el usuario).
     private static final String[] SYSTEM_FILES = {
             "bios7.bin", "bios9.bin", "firmware.bin",
@@ -97,7 +99,8 @@ public class MainActivity extends Activity {
             "jit", "jit_block", "threaded", "console_mode", "dsi_sd",
             "boot_direct", "fw_settings", "language", "mic_type", "random_mac",
             "wifi_local", "vibration", "turbo_a", "turbo_b", "stylus_zoom",
-            "rewind", "smooth", "audio_volume"};
+            "rewind", "smooth", "audio_volume", "presentation_scale",
+            "thermal_guard", "tv_mode"};
     // Portadas cacheadas: refrescar/buscar ya no redecodifica cada imagen
     // ni relee el banner de cada ROM en el hilo de la interfaz.
     private final android.util.LruCache<String, Bitmap> coverCache =
@@ -151,7 +154,7 @@ public class MainActivity extends Activity {
         });
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS  v2.1");
+        title.setText("🍊 Orange DS  v2.2");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -641,6 +644,10 @@ public class MainActivity extends Activity {
                 "📥 Importar respaldo ZIP del juego",
                 "🎮 Slot GBA: " + (hasGba
                         ? (gbaName != null ? gbaName : base + ".gba") : "vacío"),
+                "📝 Notas y guía offline",
+                "☁ Sincronizar respaldo WebDAV",
+                "🏆 RetroAchievements",
+                "🛠 Editor de partida .sav",
                 "ℹ Información",
                 "🗑 Borrar ROM de la biblioteca"};
         new AlertDialog.Builder(this)
@@ -678,8 +685,12 @@ public class MainActivity extends Activity {
                         case 8: exportBackup(rom); break;
                         case 9: pickForRom(rom, REQ_IMPORT_BACKUP); break;
                         case 10: gbaSlotMenu(rom); break;
-                        case 11: gameInfo(rom); break;
-                        case 12:
+                        case 11: notesDialog(rom); break;
+                        case 12: webDavDialog(rom); break;
+                        case 13: retroAchievementsDialog(rom); break;
+                        case 14: saveEditorDialog(rom); break;
+                        case 15: gameInfo(rom); break;
+                        case 16:
                             new AlertDialog.Builder(this)
                                     .setTitle("Borrar ROM")
                                     .setMessage("¿Borrar «" + rom.getName()
@@ -841,6 +852,23 @@ public class MainActivity extends Activity {
         note.setLineSpacing(0, 1.2f);
         note.setPadding(dp(2), dp(4), dp(2), dp(4));
         box.addView(note);
+
+        sectionLabel(box, "TV, calor y presentación");
+        choiceSetting(box, p, "presentation_scale", "Escalado de presentación",
+                new String[]{"1x nítido", "2x suave", "3x suave"},
+                new int[]{1, 2, 3}, 1, null);
+        boolSetting(box, p, "thermal_guard", "Protección por calor/batería", true);
+        choiceSetting(box, p, "tv_mode", "Pantalla externa / TV",
+                new String[]{"Apagada", "Solo superior", "Ambas pantallas"},
+                new int[]{0, 1, 2}, 0, null);
+        TextView tvNote = new TextView(this);
+        tvNote.setText("El escalado es de presentación: el núcleo sigue software 1x; "
+                + "OpenGL/resolución interna no está compilado en esta ruta libretro.");
+        tvNote.setTextColor(Color.rgb(200, 180, 160));
+        tvNote.setTextSize(13);
+        tvNote.setLineSpacing(0, 1.2f);
+        tvNote.setPadding(dp(2), dp(4), dp(2), dp(4));
+        box.addView(tvNote);
 
         sectionLabel(box, "Entrada y extras");
         boolSetting(box, p, "vibration", "Vibración", true);
@@ -1098,6 +1126,381 @@ public class MainActivity extends Activity {
     // ---------- Sistema / DSi ----------
     // Archivos que aporta el usuario en files/system; la app no incluye ninguno.
 
+
+    private EditText labeledEdit(LinearLayout box, String label, String value,
+                                 boolean password, boolean multiline) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(Color.rgb(255, 150, 40));
+        t.setTextSize(13);
+        t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        t.setPadding(dp(2), dp(10), dp(2), dp(2));
+        box.addView(t);
+        EditText e = new EditText(this);
+        e.setText(value == null ? "" : value);
+        e.setTextColor(Color.WHITE);
+        e.setHintTextColor(Color.rgb(170, 155, 140));
+        e.setTextSize(15);
+        e.setMinHeight(dp(multiline ? 150 : 52));
+        e.setGravity(multiline ? Gravity.TOP | Gravity.START
+                : Gravity.CENTER_VERTICAL | Gravity.START);
+        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(43, 30, 20));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        e.setBackground(bg);
+        if (password) e.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        else if (multiline) e.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        box.addView(e);
+        return e;
+    }
+
+    private LinearLayout dialogBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        return box;
+    }
+
+    private ScrollView dialogScroll(LinearLayout box) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        return scroll;
+    }
+
+    /** Notas/checklist y guía .txt offline por juego (prefs notes_<rom>). */
+    private void notesDialog(File rom) {
+        LinearLayout box = dialogBox();
+        TextView help = new TextView(this);
+        help.setText("Escribe notas o una checklist con líneas «[ ] tarea» / «[x] hecha». "
+                + "Puedes importar una guía .txt (máx. 512 KB); queda offline en el teléfono.");
+        help.setTextColor(Color.rgb(220, 205, 190));
+        help.setTextSize(13);
+        help.setLineSpacing(0, 1.2f);
+        box.addView(help);
+        EditText notes = labeledEdit(box, "Notas / guía",
+                prefs.getString("notes_" + rom.getName(), ""), false, true);
+        new AlertDialog.Builder(this)
+                .setTitle("📝 " + baseNameOf(rom).replace('_', ' '))
+                .setView(dialogScroll(box))
+                .setPositiveButton("Guardar", (d, w) -> {
+                    prefs.edit().putString("notes_" + rom.getName(),
+                            notes.getText().toString()).apply();
+                    toast("Notas guardadas");
+                })
+                .setNeutralButton("Importar guía .txt", (d, w) -> {
+                    prefs.edit().putString("notes_" + rom.getName(),
+                            notes.getText().toString()).apply();
+                    pickForRom(rom, REQ_GUIDE);
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private String webDavUrlFor(File rom, String baseUrl) throws Exception {
+        String base = baseUrl.trim();
+        if (!base.startsWith("https://") && !base.startsWith("http://"))
+            throw new IOException("la URL WebDAV debe empezar por https://");
+        if (!base.endsWith("/")) base += "/";
+        return base + java.net.URLEncoder.encode(
+                baseNameOf(rom) + "-respaldo-orange-ds.zip", "UTF-8")
+                .replace("+", "%20");
+    }
+
+    private java.net.HttpURLConnection webDavConnection(String url, String user,
+            String pass, String method) throws Exception {
+        java.net.HttpURLConnection c =
+                (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(60000);
+        c.setRequestProperty("User-Agent", "OrangeDS/2.2");
+        if (user != null && !user.isEmpty()) {
+            String auth = android.util.Base64.encodeToString(
+                    (user + ":" + (pass == null ? "" : pass))
+                            .getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+            c.setRequestProperty("Authorization", "Basic " + auth);
+        }
+        return c;
+    }
+
+    /** Sube/baja el respaldo ZIP del juego por WebDAV (Nextcloud, etc.). */
+    private void webDavDialog(File rom) {
+        LinearLayout box = dialogBox();
+        TextView help = new TextView(this);
+        help.setText("Sincroniza el respaldo ZIP (.sav + estados + portada) con tu servidor "
+                + "WebDAV. Al bajar, antes se guarda un respaldo local fechado. "
+                + "La contraseña queda en ajustes privados de la app: usa HTTPS.");
+        help.setTextColor(Color.rgb(220, 205, 190));
+        help.setTextSize(13);
+        help.setLineSpacing(0, 1.2f);
+        box.addView(help);
+        EditText url = labeledEdit(box, "URL de carpeta WebDAV",
+                prefs.getString("webdav_url", ""), false, false);
+        url.setHint("https://tu-servidor/remote.php/dav/files/usuario/OrangeDS/");
+        EditText user = labeledEdit(box, "Usuario",
+                prefs.getString("webdav_user", ""), false, false);
+        EditText pass = labeledEdit(box, "Contraseña / clave de app",
+                prefs.getString("webdav_pass", ""), true, false);
+        java.util.function.Supplier<String[]> save = () -> {
+            String[] v = {url.getText().toString().trim(),
+                    user.getText().toString().trim(), pass.getText().toString()};
+            prefs.edit().putString("webdav_url", v[0])
+                    .putString("webdav_user", v[1])
+                    .putString("webdav_pass", v[2]).apply();
+            return v;
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("☁ WebDAV · " + baseNameOf(rom).replace('_', ' '))
+                .setView(dialogScroll(box))
+                .setPositiveButton("⬆ Subir respaldo", (d, w) -> {
+                    String[] v = save.get();
+                    runBusy("webdav-up", () -> {
+                        if (backupEntries(rom).isEmpty())
+                            throw new IOException("todavía no hay .sav/estados que subir");
+                        File tmp = new File(getCacheDir(), "webdav-up.zip");
+                        try (OutputStream os = new FileOutputStream(tmp)) {
+                            writeBackupZip(rom, os);
+                        }
+                        java.net.HttpURLConnection c = webDavConnection(
+                                webDavUrlFor(rom, v[0]), v[1], v[2], "PUT");
+                        c.setDoOutput(true);
+                        c.setFixedLengthStreamingMode(tmp.length());
+                        c.setRequestProperty("Content-Type", "application/zip");
+                        try (InputStream in = new FileInputStream(tmp);
+                             OutputStream os = c.getOutputStream()) {
+                            copyStream(in, os);
+                        } finally { tmp.delete(); }
+                        int code = c.getResponseCode();
+                        if (code < 200 || code >= 300)
+                            throw new IOException("WebDAV respondió HTTP " + code);
+                        return "Respaldo subido a WebDAV";
+                    }, "No se pudo subir a WebDAV: ", "", null);
+                })
+                .setNeutralButton("⬇ Bajar respaldo", (d, w) -> {
+                    String[] v = save.get();
+                    runBusy("webdav-down", () -> {
+                        java.net.HttpURLConnection c = webDavConnection(
+                                webDavUrlFor(rom, v[0]), v[1], v[2], "GET");
+                        int code = c.getResponseCode();
+                        if (code < 200 || code >= 300)
+                            throw new IOException("WebDAV respondió HTTP " + code);
+                        try (InputStream in = c.getInputStream()) {
+                            return importBackupZipStream(in, rom)
+                                    + " · desde WebDAV";
+                        }
+                    }, "No se pudo bajar de WebDAV: ", "", null);
+                })
+                .setNegativeButton("Guardar datos", (d, w) -> {
+                    save.get(); toast("Datos WebDAV guardados");
+                })
+                .show();
+    }
+
+    /**
+     * RetroAchievements: perfil y logros recientes por API oficial.
+     * Honesto: el núcleo libretro usado no trae rcheevos, así que Orange DS
+     * no desbloquea logros en juego todavía; esto no finge desbloqueos.
+     */
+    private void retroAchievementsDialog(File rom) {
+        LinearLayout box = dialogBox();
+        TextView help = new TextView(this);
+        help.setText("Consulta tu perfil y logros recientes con tu usuario y clave API de "
+                + "retroachievements.org. El desbloqueo dentro del juego necesita rcheevos, "
+                + "que este núcleo no trae: aquí no se fingen logros.");
+        help.setTextColor(Color.rgb(220, 205, 190));
+        help.setTextSize(13);
+        help.setLineSpacing(0, 1.2f);
+        box.addView(help);
+        EditText user = labeledEdit(box, "Usuario RetroAchievements",
+                prefs.getString("ra_user", ""), false, false);
+        EditText key = labeledEdit(box, "Clave API",
+                prefs.getString("ra_key", ""), true, false);
+        final boolean[] hardcore = {prefs.getBoolean("ra_hardcore", false)};
+        Button hardcoreBtn = settingsButton(box, "");
+        Runnable refreshHardcore = () -> hardcoreBtn.setText(
+                "Preferencia hardcore: " + (hardcore[0] ? "Sí" : "No"));
+        refreshHardcore.run();
+        hardcoreBtn.setOnClickListener(v -> {
+            hardcore[0] = !hardcore[0]; refreshHardcore.run();
+        });
+        new AlertDialog.Builder(this)
+                .setTitle("🏆 RetroAchievements")
+                .setView(dialogScroll(box))
+                .setPositiveButton("Ver perfil", (d, w) -> {
+                    String u = user.getText().toString().trim();
+                    String k = key.getText().toString().trim();
+                    prefs.edit().putString("ra_user", u).putString("ra_key", k)
+                            .putBoolean("ra_hardcore", hardcore[0]).apply();
+                    if (u.isEmpty() || k.isEmpty()) {
+                        toast("Pon usuario y clave API de RetroAchievements");
+                        return;
+                    }
+                    runBusy("ra-profile", () -> {
+                        String api = "https://retroachievements.org/API/"
+                                + "API_GetUserSummary.php?z="
+                                + java.net.URLEncoder.encode(u, "UTF-8")
+                                + "&y=" + java.net.URLEncoder.encode(k, "UTF-8")
+                                + "&u=" + java.net.URLEncoder.encode(u, "UTF-8")
+                                + "&g=5&a=5";
+                        java.net.HttpURLConnection c = webDavConnection(api, "", "", "GET");
+                        int code = c.getResponseCode();
+                        if (code < 200 || code >= 300)
+                            throw new IOException("RetroAchievements HTTP " + code);
+                        String body;
+                        try (InputStream in = c.getInputStream()) {
+                            java.io.ByteArrayOutputStream bos =
+                                    new java.io.ByteArrayOutputStream();
+                            byte[] buf = new byte[8192]; int n;
+                            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                            body = new String(bos.toByteArray(), "UTF-8");
+                        }
+                        org.json.JSONObject o = new org.json.JSONObject(body);
+                        StringBuilder msg = new StringBuilder();
+                        msg.append(o.optString("User", u))
+                           .append(" · ").append(o.optInt("TotalPoints", 0))
+                           .append(" puntos");
+                        if (o.has("Rank") && !o.isNull("Rank"))
+                            msg.append(" · rango ").append(o.optInt("Rank", 0));
+                        org.json.JSONArray recent = o.optJSONArray("RecentAchievements");
+                        if (recent != null && recent.length() > 0) {
+                            msg.append("\nRecientes:");
+                            for (int i = 0; i < Math.min(5, recent.length()); i++) {
+                                org.json.JSONObject a = recent.optJSONObject(i);
+                                if (a != null) msg.append("\n• ")
+                                        .append(a.optString("Title", "Logro"));
+                            }
+                        }
+                        return msg.toString();
+                    }, "No se pudo consultar RetroAchievements: ", "", null);
+                })
+                .setNegativeButton("Guardar", (d, w) -> {
+                    prefs.edit().putString("ra_user", user.getText().toString().trim())
+                            .putString("ra_key", key.getText().toString().trim())
+                            .putBoolean("ra_hardcore", hardcore[0]).apply();
+                    toast("Datos RetroAchievements guardados");
+                })
+                .show();
+    }
+
+    private byte[] parseHexBytes(String text) throws Exception {
+        String clean = text.replaceAll("[^0-9A-Fa-f]", "");
+        if (clean.isEmpty() || (clean.length() & 1) != 0 || clean.length() > 128)
+            throw new IOException("hex no válido (pares de dígitos, máx. 64 bytes)");
+        byte[] out = new byte[clean.length() / 2];
+        for (int i = 0; i < out.length; i++)
+            out[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+        return out;
+    }
+
+    /** Editor hex de .sav con respaldo fechado antes de escribir. */
+    private void saveEditorDialog(File rom) {
+        File sav = savFileOf(rom);
+        if (!sav.exists() || sav.length() == 0) {
+            toast("Este juego todavía no tiene partida .sav");
+            return;
+        }
+        LinearLayout box = dialogBox();
+        TextView dump = new TextView(this);
+        dump.setTextColor(Color.rgb(220, 205, 190));
+        dump.setTextSize(12);
+        dump.setTypeface(android.graphics.Typeface.MONOSPACE);
+        try (RandomAccessFile raf = new RandomAccessFile(sav, "r")) {
+            int len = (int) Math.min(512, raf.length());
+            byte[] head = new byte[len];
+            raf.readFully(head);
+            StringBuilder sb = new StringBuilder();
+            sb.append(sav.getName()).append(" · ").append(formatSize(sav.length()))
+              .append("\nPrimeros ").append(len).append(" bytes:\n");
+            for (int i = 0; i < len; i += 16) {
+                sb.append(String.format(Locale.US, "%06X  ", i));
+                for (int j = i; j < Math.min(i + 16, len); j++)
+                    sb.append(String.format(Locale.US, "%02X ", head[j]));
+                sb.append('\n');
+            }
+            dump.setText(sb.toString());
+        } catch (Exception e) {
+            dump.setText("No se pudo leer la .sav");
+        }
+        box.addView(dump);
+        EditText offset = labeledEdit(box, "Desplazamiento (hex, ej. 1A4 o 0x1A4)",
+                "0", false, false);
+        EditText bytes = labeledEdit(box, "Bytes hex a escribir (ej. FF 00 7F)",
+                "", false, false);
+        EditText search = labeledEdit(box, "Buscar patrón hex",
+                "", false, false);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("🛠 Editor .sav · " + baseNameOf(rom).replace('_', ' '))
+                .setView(dialogScroll(box))
+                .setPositiveButton("Escribir con respaldo", null)
+                .setNeutralButton("Buscar", null)
+                .setNegativeButton("Cancelar", null)
+                .create();
+        dialog.setOnShowListener(d -> {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                new Thread(() -> {
+                    String msg;
+                    try {
+                        byte[] pattern = parseHexBytes(search.getText().toString());
+                        byte[] data = new byte[(int) Math.min(sav.length(), MAX_SAV_BYTES)];
+                        try (RandomAccessFile raf = new RandomAccessFile(sav, "r")) {
+                            raf.readFully(data);
+                        }
+                        List<String> hits = new ArrayList<>();
+                        for (int i = 0; i + pattern.length <= data.length
+                                && hits.size() < 10; i++) {
+                            boolean ok = true;
+                            for (int j = 0; j < pattern.length; j++)
+                                if (data[i + j] != pattern[j]) { ok = false; break; }
+                            if (ok) hits.add(String.format(Locale.US, "0x%X", i));
+                        }
+                        msg = hits.isEmpty() ? "Patrón no encontrado"
+                                : "Encontrado en: " + String.join(", ", hits);
+                        if (!hits.isEmpty()) runOnUiThread(() ->
+                                offset.setText(hits.get(0)));
+                    } catch (Exception e) {
+                        msg = "Búsqueda no válida: " + e.getMessage();
+                    }
+                    final String m = msg;
+                    runOnUiThread(() -> toast(m));
+                }, "sav-search").start();
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                new Thread(() -> {
+                    String msg;
+                    try {
+                        String offText = offset.getText().toString().trim()
+                                .replaceFirst("(?i)^0x", "");
+                        long off = Long.parseLong(offText, 16);
+                        byte[] data = parseHexBytes(bytes.getText().toString());
+                        if (off < 0 || off + data.length > sav.length())
+                            throw new IOException("fuera de la .sav ("
+                                    + formatSize(sav.length()) + ")");
+                        File backup = new File(savesDir, baseNameOf(rom)
+                                + ".sav.bak-editor-" + timestamp());
+                        copyFileAtomic(sav, backup, MAX_SAV_BYTES);
+                        try (RandomAccessFile raf = new RandomAccessFile(sav, "rw")) {
+                            raf.seek(off);
+                            raf.write(data);
+                            raf.getFD().sync();
+                        }
+                        msg = "Escrito en 0x" + Long.toHexString(off).toUpperCase(Locale.US)
+                                + " · respaldo: " + backup.getName();
+                        runOnUiThread(dialog::dismiss);
+                    } catch (Exception e) {
+                        msg = "No se escribió: " + e.getMessage();
+                    }
+                    final String m = msg;
+                    runOnUiThread(() -> toast(m));
+                }, "sav-editor").start();
+            });
+        });
+        dialog.show();
+    }
+
     private void systemDialog() {
         String[] items = new String[SYSTEM_FILES.length];
         for (int i = 0; i < SYSTEM_FILES.length; i++) {
@@ -1315,7 +1718,7 @@ public class MainActivity extends Activity {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null) {
             if (req == REQ_COVER) pendingCoverRom = null;
-            if (req >= REQ_EXPORT_SAV && req <= REQ_GBA_SLOT) pendingRomName = null;
+            if (req >= REQ_EXPORT_SAV && req <= REQ_GUIDE) pendingRomName = null;
             return;
         }
         if (req == REQ_SYSTEM_FILES) {
@@ -1450,6 +1853,29 @@ public class MainActivity extends Activity {
                             .apply();
                     return "Slot GBA listo: " + entryName;
                 }, "No se pudo preparar el slot GBA: ", name, null);
+                break;
+            }
+            case REQ_GUIDE: {
+                File rom = takePendingRom();
+                if (rom == null) return;
+                runBusy("import-guide", () -> {
+                    String text;
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("no se pudo abrir la guía");
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[8192]; int n; long total = 0;
+                        while ((n = in.read(buf)) > 0) {
+                            total += n;
+                            if (total > 512 * 1024) throw new IOException("guía mayor de 512 KB");
+                            bos.write(buf, 0, n);
+                        }
+                        text = new String(bos.toByteArray(), "UTF-8");
+                    }
+                    String old = prefs.getString("notes_" + rom.getName(), "");
+                    prefs.edit().putString("notes_" + rom.getName(),
+                            (old == null || old.isEmpty() ? text : old + "\n\n" + text)).apply();
+                    return "Guía importada a notas de " + baseNameOf(rom);
+                }, "No se pudo importar la guía: ", "", null);
                 break;
             }
             default:
@@ -1921,11 +2347,30 @@ public class MainActivity extends Activity {
             whitelist.put(base + suffix, new File(statesDir, base + suffix));
         whitelist.put(base + ".png", new File(coversDir, base + ".png"));
 
+        try (InputStream raw = getContentResolver().openInputStream(uri)) {
+            if (raw == null) throw new IOException("no se pudo abrir el respaldo");
+            return importBackupZipStream(raw, rom);
+        }
+    }
+
+    private String importBackupZipStream(InputStream raw, File rom) throws Exception {
+        String base = baseNameOf(rom);
+        java.util.Map<String, File> whitelist = new java.util.HashMap<>();
+        whitelist.put(base + ".sav", savFileOf(rom));
+        for (int i = 1; i <= 10; i++) {
+            for (String suffix : new String[]{".state" + i,
+                    ".state" + i + ".png", ".state" + i + ".thumb.png",
+                    ".thumb" + i + ".png"})
+                whitelist.put(base + suffix, new File(statesDir, base + suffix));
+        }
+        for (String suffix : new String[]{".autostate", ".autostate.png",
+                ".autostate.thumb.png"})
+            whitelist.put(base + suffix, new File(statesDir, base + suffix));
+        whitelist.put(base + ".png", new File(coversDir, base + ".png"));
         int applied = 0;
         long total = 0;
         String preBackupName = null;
-        try (InputStream raw = getContentResolver().openInputStream(uri);
-             ZipInputStream zin = new ZipInputStream(raw)) {
+        try (ZipInputStream zin = new ZipInputStream(raw)) {
             ZipEntry entry;
             while ((entry = zin.getNextEntry()) != null) {
                 if (entry.isDirectory()) continue;
