@@ -21,6 +21,9 @@ import android.graphics.Shader;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
@@ -75,7 +78,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -106,6 +109,10 @@ public class EmulatorActivity extends Activity {
     private volatile boolean paused = false;
     private Thread emuThread;
     private AudioTrack audio;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private volatile boolean audioFocusHeld = false;
+    private volatile boolean audioBroken = false;
     private String romPath;
     private File saveFile;
     private SharedPreferences prefs;
@@ -270,6 +277,8 @@ public class EmulatorActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("orange_ds", MODE_PRIVATE);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         String romExtra = getIntent() != null ? getIntent().getStringExtra("rom") : null;
         if (romExtra == null || romExtra.isEmpty()) { finish(); return; }
         romName = new File(romExtra).getName();
@@ -809,17 +818,32 @@ public class EmulatorActivity extends Activity {
 
     private void loadScreenLayout() {
         String o = orientKey();
-        float legacyX = prefs.getFloat("screen_" + o + "_x", 0f);
-        float legacyY = prefs.getFloat("screen_" + o + "_y", 0f);
-        float legacyScale = prefs.getFloat("screen_" + o + "_scale", 1f);
         String[] names = {"top", "bottom"};
+        boolean v23 = prefs.getBoolean(gamePrefix + "screen_" + o + "_v23", false);
         for (int i = 0; i < 2; i++) {
-            String k = "screen_" + o + "_" + names[i] + "_";
-            screenOffX[i] = prefs.getFloat(k + "x", legacyX);
-            screenOffY[i] = prefs.getFloat(k + "y", legacyY);
-            screenScale[i] = prefs.getFloat(k + "scale", legacyScale);
-            if (screenScale[i] < 0.4f || screenScale[i] > 1.8f) screenScale[i] = 1f;
+            String k = gamePrefix + "screen_" + o + "_" + names[i] + "_";
+            String old = "screen_" + o + "_" + names[i] + "_";
+            if (v23) {
+                screenOffX[i] = prefs.getFloat(k + "x", 0f);
+                screenOffY[i] = prefs.getFloat(k + "y", 0f);
+                screenScale[i] = prefs.getFloat(k + "scale", 1f);
+            } else if (o.equals("land")) {
+                // v2.3: la base horizontal ahora es lado a lado llenando el
+                // ancho; las escalas viejas (tope 180%) ya no significan lo
+                // mismo, se arranca en 100% = cada pantalla media pantalla.
+                screenOffX[i] = 0f; screenOffY[i] = 0f; screenScale[i] = 1f;
+            } else {
+                screenOffX[i] = prefs.getFloat(old + "x",
+                        prefs.getFloat("screen_" + o + "_x", 0f));
+                screenOffY[i] = prefs.getFloat(old + "y",
+                        prefs.getFloat("screen_" + o + "_y", 0f));
+                screenScale[i] = prefs.getFloat(old + "scale",
+                        prefs.getFloat("screen_" + o + "_scale", 1f));
+            }
+            if (!(screenScale[i] >= 0.4f)) screenScale[i] = 1f;
+            if (screenScale[i] > 4f) screenScale[i] = 4f;
         }
+        if (!v23) saveScreenLayout();
     }
 
     private void saveScreenLayout() {
@@ -827,11 +851,12 @@ public class EmulatorActivity extends Activity {
         String[] names = {"top", "bottom"};
         SharedPreferences.Editor e = prefs.edit();
         for (int i = 0; i < 2; i++) {
-            String k = "screen_" + o + "_" + names[i] + "_";
+            String k = gamePrefix + "screen_" + o + "_" + names[i] + "_";
             e.putFloat(k + "x", screenOffX[i])
                     .putFloat(k + "y", screenOffY[i])
                     .putFloat(k + "scale", screenScale[i]);
         }
+        e.putBoolean(gamePrefix + "screen_" + o + "_v23", true);
         e.apply();
     }
 
@@ -1243,7 +1268,9 @@ public class EmulatorActivity extends Activity {
             if (Math.abs(speedFactor - SPEEDS[i]) < 0.01) idx = i;
         speedFactor = SPEEDS[(idx + 1) % SPEEDS.length];
         audioFlushRequested = true;
-        toast("Velocidad x" + speedLabel());
+        toast("Velocidad x" + speedLabel() + (speedFactor > 2
+                ? " (sin audio)" : speedFactor != 1
+                ? " (audio con tono cambiado)" : " (audio normal)"));
     }
 
     private String speedLabel() {
@@ -2338,30 +2365,9 @@ public class EmulatorActivity extends Activity {
         short[] discard = new short[8192];
         while (Native.drainAudio(discard) > 0) { /* descartar audio de arranque */ }
 
-        try {
-            int minBuf = AudioTrack.getMinBufferSize(OUTPUT_RATE,
-                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            audio = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                    .setAudioFormat(new AudioFormat.Builder()
-                            .setSampleRate(OUTPUT_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(Math.max(minBuf * 2, 65536))
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build();
-            if (audio.getState() != AudioTrack.STATE_INITIALIZED)
-                throw new IllegalStateException("AudioTrack no inicializado");
-            audio.play();
-        } catch (Exception e) {
-            if (audio != null) {
-                try { audio.release(); } catch (Exception ignored) {}
-                audio = null;
-            }
+        requestAudioFocus();
+        if (!createAudioTrack())
             toast("Audio no disponible en este momento: el juego sigue en silencio");
-        }
 
         running = true;
         updateKeepScreenOn();
@@ -2374,6 +2380,147 @@ public class EmulatorActivity extends Activity {
         emuThread = new Thread(this::emuLoop, "orange-ds-emu");
         emuThread.setPriority(Thread.MAX_PRIORITY - 1);
         emuThread.start();
+    }
+
+
+    // Foco de audio + ruta real (altavoz/auriculares/Bluetooth). Sin foco,
+    // Android puede dejar el AudioTrack en pausa o inaudible.
+    private void requestAudioFocus() {
+        if (audioManager == null)
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager == null) return;
+        try {
+            if (audioFocusRequest == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(
+                        AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(change -> {
+                            if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                                audioFocusHeld = true;
+                                audioFlushRequested = true;
+                                if (audio != null && audioOn && !paused) {
+                                    try { audio.setVolume(1f); audio.play(); }
+                                    catch (Exception ignored) {}
+                                }
+                            } else if (change
+                                    == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                                if (audio != null) {
+                                    try { audio.setVolume(0.3f); }
+                                    catch (Exception ignored) {}
+                                }
+                            } else {
+                                audioFocusHeld = false;
+                                if (audio != null) {
+                                    try { audio.pause(); audio.flush(); }
+                                    catch (Exception ignored) {}
+                                }
+                            }
+                        })
+                        .build();
+            }
+            int r = audioManager.requestAudioFocus(audioFocusRequest);
+            audioFocusHeld = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        } catch (Exception ignored) {}
+    }
+
+    private void abandonAudioFocus() {
+        audioFocusHeld = false;
+        if (audioManager != null && audioFocusRequest != null) {
+            try { audioManager.abandonAudioFocusRequest(audioFocusRequest); }
+            catch (Exception ignored) {}
+        }
+    }
+
+    private String audioRouteLabel() {
+        try {
+            if (audioManager == null) return "salida del sistema";
+            boolean speaker = false;
+            for (AudioDeviceInfo d : audioManager.getDevices(
+                    AudioManager.GET_DEVICES_OUTPUTS)) {
+                int t = d.getType();
+                if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || t == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        || t == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                    return "Bluetooth";
+                if (t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                        || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        || t == AudioDeviceInfo.TYPE_USB_HEADSET
+                        || t == AudioDeviceInfo.TYPE_USB_DEVICE)
+                    return "auriculares";
+                if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) speaker = true;
+            }
+            return speaker ? "altavoz" : "salida del sistema";
+        } catch (Exception e) {
+            return "salida del sistema";
+        }
+    }
+
+    private boolean createAudioTrack() {
+        try {
+            if (audio != null) {
+                try { audio.stop(); } catch (Exception ignored) {}
+                try { audio.release(); } catch (Exception ignored) {}
+                audio = null;
+            }
+            int minBuf = AudioTrack.getMinBufferSize(OUTPUT_RATE,
+                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            audio = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(OUTPUT_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, 65536))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            if (audio.getState() != AudioTrack.STATE_INITIALIZED)
+                throw new IllegalStateException("AudioTrack no inicializado");
+            audio.setVolume(1f);
+            audio.play();
+            audioFramesWritten = Integer.toUnsignedLong(
+                    audio.getPlaybackHeadPosition());
+            pendingFrames = 0;
+            pendingOutFrames = 0;
+            resamplePos = 0;
+            smoothedRatio = -1;
+            audioBroken = false;
+            return audio.getPlayState() == AudioTrack.PLAYSTATE_PLAYING;
+        } catch (Exception e) {
+            if (audio != null) {
+                try { audio.release(); } catch (Exception ignored) {}
+                audio = null;
+            }
+            return false;
+        }
+    }
+
+    // Cada ~1 s: si la pista murió, quedó en pausa o perdió el foco, se
+    // recrea/reanuda en vez de quedarse en silencio para siempre.
+    private void ensureAudioPlaying() {
+        if (!audioOn || paused) return;
+        if (!audioFocusHeld) requestAudioFocus();
+        if (audio == null || audioBroken
+                || audio.getState() != AudioTrack.STATE_INITIALIZED) {
+            createAudioTrack();
+            return;
+        }
+        if (audio.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+            try {
+                audio.flush();
+                audio.play();
+                audioFramesWritten = Integer.toUnsignedLong(
+                        audio.getPlaybackHeadPosition());
+            } catch (Exception e) {
+                createAudioTrack();
+            }
+        }
     }
 
     private int maxAutoSkip() {
@@ -2417,7 +2564,7 @@ public class EmulatorActivity extends Activity {
                 lastPlaytimeTick = System.currentTimeMillis();
                 continue;
             }
-            boolean audioGateOpen = audioOn && speedFactor == 1;
+            boolean audioGateOpen = audioOn && speedFactor <= 2;
             if (audioFlushRequested || audioGateOpen != audioGateWasOpen) {
                 flushAudioQueue();
                 audioFlushRequested = false;
@@ -2488,7 +2635,7 @@ public class EmulatorActivity extends Activity {
 
             int n;
             while ((n = Native.drainAudio(audioIn)) > 0) {
-                if (audioOn && audio != null && speedFactor == 1)
+                if (audioOn && audio != null && speedFactor <= 2)
                     writeAudio(audioIn, n, audioOut);
             }
 
@@ -2507,6 +2654,7 @@ public class EmulatorActivity extends Activity {
 
             coreFrames++;
             frameIndex++;
+            if (frameIndex % 60 == 0) ensureAudioPlaying();
             maybeCaptureRewind();
             maybeCaptureGifFrame();
             maybeCaptureMp4Frame();
@@ -2572,7 +2720,7 @@ public class EmulatorActivity extends Activity {
             try {
                 audio.pause();
                 audio.flush();
-                audio.play();
+                if (audioOn && !paused) audio.play();
                 audioFramesWritten = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
             } catch (Exception ignored) {}
         }
@@ -2620,10 +2768,11 @@ public class EmulatorActivity extends Activity {
         long queued = audioFramesWritten
                 - Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
         if (queued < 0) queued = 0;
-        if (queued > 16000) {
-            pendingFrames = 0;
-            resamplePos = 0;
-            return;
+        if (queued > 24000) {
+            // Cola atorada (p. ej. pista pausada por el sistema): se vacía
+            // y se sigue con el audio actual, no se descarta en silencio.
+            flushAudioQueue();
+            if (audio == null) return;
         }
         if (pendingFrames + inFrames > pendingAudio.length / 2) {
             pendingFrames = 0;
@@ -2632,7 +2781,7 @@ public class EmulatorActivity extends Activity {
         System.arraycopy(in, 0, pendingAudio, pendingFrames * 2, inFrames * 2);
         pendingFrames += inFrames;
 
-        double base = (double) inputRate / OUTPUT_RATE;
+        double base = (double) inputRate / OUTPUT_RATE * speedFactor;
         double target = 4800.0;
         double factor = Math.max(0.84, Math.min(1.06, queued / target));
         double desired = base * factor;
@@ -2671,7 +2820,7 @@ public class EmulatorActivity extends Activity {
 
         if (outFrames > 0) {
             int written = audio.write(out, 0, outFrames * 2, AudioTrack.WRITE_NON_BLOCKING);
-            if (written < 0) written = 0;
+            if (written < 0) { audioBroken = true; written = 0; }
             written &= ~1;
             audioFramesWritten += written / 2;
             int left = outFrames - written / 2;
@@ -2689,7 +2838,8 @@ public class EmulatorActivity extends Activity {
         if (pendingOutFrames <= 0 || audio == null) return;
         int written = audio.write(pendingOut, 0, pendingOutFrames * 2,
                 AudioTrack.WRITE_NON_BLOCKING);
-        if (written <= 0) return;
+        if (written < 0) { audioBroken = true; pendingOutFrames = 0; return; }
+        if (written == 0) return;
         written &= ~1;
         audioFramesWritten += written / 2;
         int remain = pendingOutFrames - written / 2;
@@ -2753,6 +2903,17 @@ public class EmulatorActivity extends Activity {
 
     private String onOff(boolean v) { return v ? "Sí" : "No"; }
 
+    private String presetName() {
+        switch (screenMode) {
+            case 1: return "Lado a lado (llenar)";
+            case 4: return "Grande superior + pequeña inferior";
+            case 5: return "Grande inferior + pequeña superior";
+            case 2: return "Solo superior (llenar)";
+            case 3: return "Solo inferior táctil (llenar)";
+            default: return "Doble movable (100% = media pantalla en horizontal)";
+        }
+    }
+
     private void showSettings() {
         paused = true;
         settingsOpen = true;
@@ -2784,6 +2945,7 @@ public class EmulatorActivity extends Activity {
 
         box.addView(sectionLabel("PANTALLAS"));
         Button screenModeBtn = settingsBtn(box, null);
+        Button presetBtn = settingsBtn(box, null);
         Button layoutBtn = settingsBtn(box, null);
         Button filterBtn = settingsBtn(box, null);
         Button moveTopBtn = settingsBtn(box, null);
@@ -2869,7 +3031,8 @@ public class EmulatorActivity extends Activity {
             autoStateBtn.setText("Estado automático al salir/volver: " + onOff(autoState)
                     + (statesDisabled() ? " (no en DSi)" : ""));
             speedBtn.setText("Velocidad: x" + speedLabel()
-                    + (speedFactor != 1 ? " (sin audio)" : ""));
+                    + (speedFactor > 2 ? " (sin audio a 4x/8x)"
+                    : speedFactor != 1 ? " (audio con tono cambiado)" : ""));
             rewindBtn.setText("Rebobinar (cada 2 s, hasta 30 s): " + onOff(rewindOn)
                     + (statesDisabled() ? " (no en DSi)" : ""));
             playtimeBtn.setText("⏱ Tiempo jugado: " + formatPlaytime(playtimeSec));
@@ -2879,13 +3042,15 @@ public class EmulatorActivity extends Activity {
                     ? "⏹ Terminar grabación de macro"
                     : "⏺ Grabar macro con los botones táctiles");
             screenModeBtn.setText("Modo de pantallas: " + SCREEN_MODE_NAMES[screenMode]);
+            presetBtn.setText("Preset pantallas: " + presetName()
+                    + " (tocar cambia: doble, lado a lado, grande+pequeña, solo una)");
             layoutBtn.setText("Doble movable: "
                     + (layoutMode == 0 ? "Arriba / Abajo" : "Abajo / Arriba"));
             filterBtn.setText("Filtro de pantalla: " + FILTER_NAMES[filter]);
             topSizeBtn.setText("Tamaño pantalla superior: "
-                    + Math.round(screenScale[0] * 100) + "%");
+                    + Math.round(screenScale[0] * 100) + "% (hasta 400%, pellizca también)");
             bottomSizeBtn.setText("Tamaño pantalla inferior: "
-                    + Math.round(screenScale[1] * 100) + "%");
+                    + Math.round(screenScale[1] * 100) + "% (hasta 400%, pellizca también)");
             stylusZoomBtn.setText("Lupa stylus al tocar: " + onOff(stylusZoom));
             fpsBtn.setText("Contador FPS: " + (showFps ? "Visible" : "Oculto"));
             batteryBtn.setText("Batería en pantalla: " + onOff(batteryHud)
@@ -2914,7 +3079,8 @@ public class EmulatorActivity extends Activity {
             skipBtn.setText("Frameskip: " + (frameskipMode < 0
                     ? "Automático" : frameskipMode == 0 ? "Sin saltos"
                     : String.valueOf(frameskipMode)));
-            audioBtn.setText("Audio: " + (audioOn ? "Activado" : "Silencio"));
+            audioBtn.setText("Audio: " + (audioOn ? "Activado · " + audioRouteLabel() : "Silencio")
+                    + " (volumen con botones del teléfono)");
             volumeBtn.setText("🔊 Volumen: " + Math.round(audioVolume * 100) + "%");
             jitBtn.setText("JIT: " + onOff(jitOn) + " (aplica al reabrir)");
             jitBlockBtn.setText("Bloque JIT: " + jitBlock + " (aplica al reabrir)");
@@ -2962,6 +3128,25 @@ public class EmulatorActivity extends Activity {
             refresh.run();
             gameView.postInvalidate();
         });
+        presetBtn.setOnClickListener(v -> {
+            int[] order = {0, 1, 4, 5, 2, 3};
+            int cur = 0;
+            for (int i = 0; i < order.length; i++)
+                if (order[i] == screenMode) cur = i;
+            screenMode = order[(cur + 1) % order.length];
+            prefs.edit().putInt(gamePrefix + "screen_mode", screenMode).apply();
+            if (screenMode == 0) {
+                for (int i = 0; i < 2; i++) {
+                    screenOffX[i] = 0f; screenOffY[i] = 0f; screenScale[i] = 1f;
+                }
+                saveScreenLayout();
+            }
+            swappedScreens = false;
+            applyLiveCoreOptions();
+            refresh.run();
+            gameView.postInvalidate();
+            toast("Preset: " + presetName());
+        });
         layoutBtn.setOnClickListener(v -> {
             layoutMode = layoutMode == 0 ? 1 : 0;
             prefs.edit().putInt(gamePrefix + "layout", layoutMode).apply();
@@ -2977,7 +3162,7 @@ public class EmulatorActivity extends Activity {
             gameView.postInvalidate();
         });
         java.util.function.IntConsumer cycleSize = idx -> {
-            float[] sizes = {0.55f, 0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f, 1.75f};
+            float[] sizes = {0.55f, 0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f, 1.75f, 2f, 2.5f, 3f, 3.5f, 4f};
             int next = 0;
             for (int i = 0; i < sizes.length; i++)
                 if (screenScale[idx] >= sizes[i] - 0.01f) next = (i + 1) % sizes.length;
@@ -3093,6 +3278,10 @@ public class EmulatorActivity extends Activity {
         audioBtn.setOnClickListener(v -> {
             audioOn = !audioOn;
             prefs.edit().putBoolean(gamePrefix + "audio", audioOn).apply();
+            audioFlushRequested = true;
+            if (audioOn) requestAudioFocus();
+            toast(audioOn ? "Audio activado · " + audioRouteLabel()
+                    : "Audio en silencio");
             refresh.run();
         });
         volumeBtn.setOnClickListener(v -> {
@@ -3461,6 +3650,9 @@ public class EmulatorActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         paused = true;
+        if (audio != null) {
+            try { audio.pause(); audio.flush(); } catch (Exception ignored) {}
+        }
         clearInputs();
         updateKeepScreenOn();
         persistPlaytime();
@@ -3479,6 +3671,11 @@ public class EmulatorActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         paused = editMode || screenEditMode || settingsOpen;
+        requestAudioFocus();
+        audioFlushRequested = true;
+        if (audio != null && audioOn && !paused) {
+            try { audio.play(); } catch (Exception ignored) { audioBroken = true; }
+        }
         updateKeepScreenOn();
         hideSystemBars();
         if (micReal && running) startMic();
@@ -3529,7 +3726,9 @@ public class EmulatorActivity extends Activity {
         if (audio != null && (emuThread == null || !emuThread.isAlive())) {
             try { audio.stop(); } catch (Exception ignored) {}
             audio.release();
+            audio = null;
         }
+        abandonAudioFocus();
         super.onDestroy();
     }
 
@@ -3563,19 +3762,29 @@ public class EmulatorActivity extends Activity {
         }
 
         private Rect panelRect(int idx, int cw, int ch, int w, int h) {
-            int reservedBottom = cw > ch ? dp(40) : dp(150);
-            int topReserve = dp(52);
+            boolean land = cw > ch;
+            int reservedBottom = land ? 0 : dp(150);
+            int topReserve = land ? dp(4) : dp(52);
             int availH = Math.max(1, ch - reservedBottom - topReserve);
-            float scale = Math.min(cw / (float) w, availH / (float) h);
-            int baseDw = Math.max(1, (int) (w * scale));
-            int baseDh = Math.max(1, (int) (h * scale));
-            int baseDx = (cw - baseDw) / 2;
-            int baseDy = topReserve + Math.max(0, (availH - baseDh) / 2);
+            float scale;
+            int baseCx, baseCy;
+            if (land) {
+                // Base horizontal: lado a lado. 100% = cada pantalla llena
+                // media pantalla de ancho (o todo el alto útil).
+                scale = Math.min((cw / 2f) / w, availH / (h / 2f));
+                baseCx = cw * (idx == 0 ? 1 : 3) / 4;
+                baseCy = topReserve + availH / 2;
+            } else {
+                scale = Math.min(cw / (float) w, availH / (float) h);
+                baseCx = cw / 2;
+                int baseDh = Math.max(1, (int) (h * scale));
+                int baseDy = topReserve + Math.max(0, (availH - baseDh) / 2);
+                baseCy = baseDy + (idx == 0 ? baseDh / 4 : baseDh * 3 / 4);
+            }
             int dw = Math.max(1, (int) (w * scale * screenScale[idx]));
             int dh = Math.max(1, (int) ((h / 2f) * scale * screenScale[idx]));
-            int cx = baseDx + baseDw / 2 + Math.round(screenOffX[idx]);
-            int cy = baseDy + (idx == 0 ? baseDh / 4 : baseDh * 3 / 4)
-                    + Math.round(screenOffY[idx]);
+            int cx = baseCx + Math.round(screenOffX[idx]);
+            int cy = baseCy + Math.round(screenOffY[idx]);
             int dx = cx - dw / 2;
             int dy = cy - dh / 2;
             dx = Math.max(-dw + dp(48), Math.min(cw - dp(48), dx));
@@ -3584,8 +3793,9 @@ public class EmulatorActivity extends Activity {
         }
 
         private Rect wholeFrameRect(int cw, int ch, int w, int h) {
-            int reservedBottom = cw > ch ? dp(40) : dp(150);
-            int topReserve = dp(52);
+            boolean land = cw > ch;
+            int reservedBottom = land ? 0 : dp(150);
+            int topReserve = land ? dp(4) : dp(52);
             int availH = Math.max(1, ch - reservedBottom - topReserve);
             float scale = Math.min(cw / (float) w, availH / (float) h);
             int dw = Math.max(1, (int) (w * scale));
@@ -3881,7 +4091,7 @@ public class EmulatorActivity extends Activity {
                 if (action == MotionEvent.ACTION_POINTER_DOWN || lastPinchDist <= 0) {
                     lastPinchDist = dist;
                 } else if (action == MotionEvent.ACTION_MOVE && dist > 0) {
-                    screenScale[editScreen] = Math.max(0.4f, Math.min(1.8f,
+                    screenScale[editScreen] = Math.max(0.4f, Math.min(4f,
                             screenScale[editScreen] * dist / lastPinchDist));
                     lastPinchDist = dist;
                     screenOffX[editScreen] += mx - lastEditX;

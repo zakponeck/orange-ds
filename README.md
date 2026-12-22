@@ -1,7 +1,7 @@
 # Orange DS
 
 Emulador de Nintendo DS/DSi para el realme C75 de Brandon, estilo Orange GBA.
-La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
+La **v2.3** corrige el sonido (foco de audio, ruta altavoz/auriculares/Bluetooth, reanudar/recrear la pista si el sistema la pausa, audio a 0.5x/2x con tono cambiado y silencio claro a 4x/8x) y el tamaño de pantallas (base horizontal lado a lado que llena el ancho, pellizco y botón hasta 400%, presets doble/lado a lado/grande+pequeña/solo una, guardado por juego y orientación), con la misma firma e instalación encima. La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
 instalación encima: MP4 de 10 s (video H.264 sin audio), pantalla
 externa/TV por Presentation API (superior o ambas), escalado de
 presentación 1x/2x/3x, protección por calor/batería con temperatura en
