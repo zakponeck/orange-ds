@@ -2,6 +2,9 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.10: .so de 64 bits alineadas a página de 16 KB (equipos Android
+# 15+ con página de 16 KB; en 4 KB sigue funcionando igual) y
+# Commons Compress 1.27.1 + Commons IO 2.22.0.
 # Requiere: JDK 17 (JAVA_HOME), Android NDK (ANDROID_NDK_HOME), SDK 35 (ANDROID_HOME).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -23,10 +26,14 @@ fi
 # - jni/Android.mk: HAVE_WIFI=1 para multijugador local UDP de melonDS.
 python3 - <<'PY'
 p = 'core/jni/Android.mk'; s = open(p).read()
+orig = s
 s = s.replace('ROOT_DIR     := $(LOCAL_PATH)/..', 'ROOT_DIR     := $(abspath $(LOCAL_PATH)/..)')
 if 'HAVE_WIFI' not in s:
     s = s.replace('HAVE_THREADS := 1', 'HAVE_THREADS := 1\nHAVE_WIFI := 1')
-open(p, 'w').write(s)
+# Solo escribir si cambió: reescribir Android.mk en cada corrida hacía
+# que ndk-build recompilara todo el núcleo siempre (v2.10).
+if s != orig:
+    open(p, 'w').write(s)
 p = 'core/src/dolphin/CommonFuncs.cpp'; s = open(p).read()
 if '__ANDROID__' not in s:
     s = s.replace('#if defined(__GLIBC__)', '#if defined(__ANDROID__) || defined(__GLIBC__)', 1)
@@ -303,9 +310,19 @@ PY
 ABIS="${ORANGE_DS_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"
 rm -rf "$WORK/apk/lib"
 for ABI in $ABIS; do
+  # Página de 16 KB: solo 64 bits (los equipos de 16 KB son de 64 bits;
+  # alinear también 32 bits solo engordaría el APK sin beneficio).
+  PAGEFLAGS=""
+  case "$ABI" in
+    arm64-v8a|x86_64)
+      PAGEFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" ;;
+  esac
   echo "=== Núcleo melonDS $ABI ==="
-  (cd core && "$ANDROID_NDK_HOME/ndk-build" -j"$(nproc)" APP_ABI="$ABI" \
-    APP_PLATFORM=android-26 APP_OPTIM=release)
+  # -j2 por defecto: con -j$(nproc) el compilador de teakra puede
+  # morir por falta de memoria en máquinas chicas/compartidas
+  # (Error 137); en una máquina grande: ORANGE_DS_JOBS=8 ./build.sh
+  (cd core && "$ANDROID_NDK_HOME/ndk-build" -j"${ORANGE_DS_JOBS:-2}" APP_ABI="$ABI" \
+    APP_PLATFORM=android-26 APP_OPTIM=release APP_LDFLAGS="$PAGEFLAGS")
   mkdir -p "$WORK/apk/lib/$ABI"
   cp "core/libs/$ABI/libretro.so" "$WORK/apk/lib/$ABI/libmelonds.so"
   "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
@@ -320,7 +337,7 @@ for ABI in $ABIS; do
   echo "=== Puente Orange DS $ABI ==="
   "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" \
     --target="$TARGET" -O3 -DNDEBUG -fPIC -shared \
-    $ARCHFLAGS -ffunction-sections -fdata-sections \
+    $ARCHFLAGS $PAGEFLAGS -ffunction-sections -fdata-sections \
     -Wl,--gc-sections \
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
     app/src/main/cpp/orange_ds_bridge.c \
@@ -342,9 +359,9 @@ mkdir -p "$WORK/classes"
 find app/src/main/java "$WORK/gen" -name '*.java' > "$WORK/sources.txt"
 # junrar (RAR4/RAR5, UnRAR) + slf4j-api (MIT) + Commons Compress (Apache-2.0)
 # XZ for Java (0BSD) y Commons IO (Apache-2.0) para .7z, en app/libs/
-LIBS="$ROOT/app/libs/junrar-8.1.2.jar:$ROOT/app/libs/slf4j-api-2.0.17.jar:$ROOT/app/libs/commons-compress-1.26.1.jar:$ROOT/app/libs/xz-1.10.jar:$ROOT/app/libs/commons-io-2.16.1.jar"
+LIBS="$ROOT/app/libs/junrar-8.1.2.jar:$ROOT/app/libs/slf4j-api-2.0.17.jar:$ROOT/app/libs/commons-compress-1.27.1.jar:$ROOT/app/libs/xz-1.10.jar:$ROOT/app/libs/commons-io-2.22.0.jar"
 javac -encoding UTF-8 -g:none -source 17 -target 17 -cp "$PLATFORM:$LIBS" -d "$WORK/classes" @"$WORK/sources.txt"
-"$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class') "$ROOT/app/libs/junrar-8.1.2.jar" "$ROOT/app/libs/slf4j-api-2.0.17.jar" "$ROOT/app/libs/commons-compress-1.26.1.jar" "$ROOT/app/libs/xz-1.10.jar" "$ROOT/app/libs/commons-io-2.16.1.jar"
+"$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class') "$ROOT/app/libs/junrar-8.1.2.jar" "$ROOT/app/libs/slf4j-api-2.0.17.jar" "$ROOT/app/libs/commons-compress-1.27.1.jar" "$ROOT/app/libs/xz-1.10.jar" "$ROOT/app/libs/commons-io-2.22.0.jar"
 
 # 4) Empaquetar, alinear y firmar
 cp "$WORK/unsigned.apk" "$WORK/orange.apk"
@@ -368,7 +385,10 @@ out.close(); src.close()
 shutil.move('orange2.apk', 'orange.apk')
 PY
 cd "$ROOT"
-"$BT/zipalign" -f -p 4 "$WORK/orange.apk" "$WORK/orange-aligned.apk"
+# -P 16: .so sin comprimir alineadas a 16 KB dentro del APK (página
+# de 16 KB; -P no se puede combinar con -p). El 4 final es la
+# alineación clásica del resto de entradas.
+"$BT/zipalign" -f -P 16 4 "$WORK/orange.apk" "$WORK/orange-aligned.apk"
 KEYSTORE="${ORANGE_DS_KEYSTORE:-$HOME/workspace/orange-ds-signing/orange-ds.p12}"
 if [ -n "${ORANGE_DS_KEYSTORE_PASSWORD:-}" ]; then
   PASS="$ORANGE_DS_KEYSTORE_PASSWORD"

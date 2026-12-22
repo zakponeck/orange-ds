@@ -29,7 +29,7 @@
 - **slf4j-api 2.0.17** (`app/libs/slf4j-api-2.0.17.jar`, dependencia de
   junrar): **MIT**. Licencia en el APK como `assets/LICENSE-slf4j.txt`.
 
-- **Apache Commons Compress 1.26.1** (`app/libs/commons-compress-1.26.1.jar`,
+- **Apache Commons Compress 1.27.1** (`app/libs/commons-compress-1.27.1.jar`,
   de https://commons.apache.org/proper/commons-compress/): extracción `.7z`,
   bajo **Apache License 2.0**. Licencia y aviso completos en el APK como
   `assets/LICENSE-commons-compress.txt` y `assets/NOTICE-commons-compress.txt`.
@@ -41,7 +41,14 @@
   `core/jni/Android.mk` activa `HAVE_WIFI=1` para el multijugador local UDP
   de melonDS. No incluye Nintendo WFC ni archivos de Nintendo.
 
-- **Apache Commons IO 2.16.1** (`app/libs/commons-io-2.16.1.jar`, de
+- **Apache Commons IO 2.22.0** (`app/libs/commons-io-2.22.0.jar`, de
   https://commons.apache.org/proper/commons-io/): dependencia de Commons
   Compress para `.7z`, bajo **Apache License 2.0**. Licencia y aviso en el
   APK como `assets/LICENSE-commons-io.txt` y `assets/NOTICE-commons-io.txt`.
+
+- Nota v2.10: Commons Compress 1.28.0 no se usa porque su lector `.7z`
+  requiere commons-lang3 en tiempo de ejecución (probado:
+  `NoClassDefFoundError: org/apache/commons/lang3/ArrayUtils` sin él);
+  1.27.1 + Commons IO 2.22.0 leen `.7z` con solo XZ for Java, como antes.
+- Orange DS (interfaz y puente) es de zakponeck
+  (vargvikernes05@gmail.com), publicado bajo GPL-3.0 como el núcleo.

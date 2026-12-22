@@ -83,7 +83,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.10: compatibilidad/optimización real (ABI efectiva y página 16 KB en DeviceCompat, .so 64 bits alineadas a 16 KB, perfil Auto adaptativo por gama, Commons Compress 1.27.1/IO 2.22.0, créditos en Ajustes); sobre v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -562,6 +562,9 @@ public class EmulatorActivity extends Activity {
         switch (profile) {
             case 1: return 16;
             case 3: return 8;
+            // v2.10 Auto: en gama baja bloque 16 (menos memoria y
+            // tirones al compilar JIT que 32); en media/alta, 32.
+            case 4: return DeviceCompat.lowTier(this) ? 16 : 32;
             default: return 32;
         }
     }
@@ -569,8 +572,11 @@ public class EmulatorActivity extends Activity {
     private boolean defaultThreaded() {
         // v2.7: en gama baja/RAM baja/pocos núcleos, sin hilos extra
         // por defecto para no robar CPU al audio ni calentar.
+        // v2.10: Auto usa la misma gama estimada de DeviceCompat
+        // (incluye 32 bits sin JIT, no solo RAM/núcleos).
         if (DeviceCompat.lowRam(this) || DeviceCompat.cores() <= 4)
             return false;
+        if (profile == 4 && DeviceCompat.lowTier(this)) return false;
         return profile == 0 || profile == 1 || profile == 4;
     }
 
@@ -578,6 +584,8 @@ public class EmulatorActivity extends Activity {
         switch (profile) {
             case 2: return "Cubic";
             case 0: case 3: return "None";
+            // v2.10 Auto: audio ligero en gama baja, lineal en el resto.
+            case 4: return DeviceCompat.lowTier(this) ? "None" : "Linear";
             default: return "Linear";
         }
     }
@@ -586,6 +594,8 @@ public class EmulatorActivity extends Activity {
         switch (profile) {
             case 2: return "16-bit";
             case 0: case 3: return "10-bit";
+            case 4: return DeviceCompat.lowTier(this)
+                    ? "10-bit" : "Automatic";
             default: return "Automatic";
         }
     }
@@ -3855,7 +3865,11 @@ public class EmulatorActivity extends Activity {
         TextView rendererNote = new TextView(this);
         rendererNote.setText("Renderer software 1x (256x192 por pantalla). "
                 + "Sin OpenGL ni resolución interna en esta ruta libretro: "
-                + "el escalado/filtro es de presentación.");
+                + "el escalado/filtro es de presentación.\n"
+                + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
+                + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
+                + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0). "
+                + "Sin juegos ni BIOS incluidos.");
         rendererNote.setTextColor(Color.rgb(200, 180, 160));
         rendererNote.setTextSize(13);
         rendererNote.setLineSpacing(0, 1.2f);
@@ -4157,7 +4171,7 @@ public class EmulatorActivity extends Activity {
                     .remove(gamePrefix + "jit")
                     .remove(gamePrefix + "jit_block")
                     .remove(gamePrefix + "threaded").apply();
-            jitOn = true;
+            jitOn = DeviceCompat.jitAvailable();
             jitBlock = defaultJitBlock();
             threadedOn = defaultThreaded();
             applyLiveCoreOptions();
@@ -4192,7 +4206,7 @@ public class EmulatorActivity extends Activity {
         });
         jitBtn.setOnClickListener(v -> {
             if (!DeviceCompat.jitAvailable()) {
-                toast("Este celular es " + DeviceCompat.primaryAbi()
+                toast("Este celular es " + DeviceCompat.effectiveAbi()
                         + ": melonDS no tiene JIT de 32 bits, va con "
                         + "intérprete. Usa perfil Rendimiento y frameskip "
                         + "automático.");

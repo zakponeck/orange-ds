@@ -58,7 +58,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -387,7 +387,11 @@ public class MainActivity extends Activity {
         });
         TextView settingsNote = new TextView(this);
         settingsNote.setText("La vista, el orden y el filtro se guardan. "
-                + "Escanear importa copias a Orange DS; tus archivos originales no se tocan.");
+                + "Escanear importa copias a Orange DS; tus archivos originales no se tocan.\n\n"
+                + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
+                + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
+                + "Núcleo melonDS de Arisotura y colaboradores, bajo GPL-3.0. "
+                + "Sin juegos ni BIOS incluidos: usa tus propias copias.");
         settingsNote.setTextColor(Color.rgb(205, 190, 175));
         settingsNote.setTextSize(13);
         settingsNote.setLineSpacing(0, 1.2f);
@@ -408,8 +412,9 @@ public class MainActivity extends Activity {
 
         TextView credit = new TextView(this);
         credit.setText("Toca un juego para jugar · ⋮ o toque largo: favorito, etiquetas, portada, ajustes, trucos y respaldos.\n"
+                + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
                 + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0) · RAR con junrar (UnRAR) · "
-                + "7z con Apache Commons Compress (Apache-2.0). Sin juegos ni archivos Nintendo incluidos.");
+                + "7z con Apache Commons Compress (Apache-2.0). Sin juegos ni BIOS incluidos.");
         credit.setTextColor(Color.rgb(170, 160, 150));
         credit.setTextSize(12);
         credit.setLineSpacing(0, 1.2f);
@@ -1396,7 +1401,12 @@ public class MainActivity extends Activity {
         TextView devNote = new TextView(this);
         devNote.setText("Este equipo: " + DeviceCompat.summary(this)
                 + ". APK universal: arm64-v8a y x86_64 con JIT; "
-                + "armeabi-v7a y x86 con intérprete (más lento).");
+                + "armeabi-v7a y x86 con intérprete (más lento). "
+                + "Perfil Automático: en gama baja sin renderer por hilos, "
+                + "bloque JIT 16 y audio ligero; en gama media/alta, "
+                + "hilos, bloque 32 y audio lineal.\n"
+                + "Orange DS por zakponeck · vargvikernes05@gmail.com · "
+                + "melonDS (GPL-3.0), sin juegos ni BIOS incluidos.");
         devNote.setTextColor(Color.rgb(200, 180, 160));
         devNote.setTextSize(13);
         devNote.setLineSpacing(0, 1.2f);
@@ -1412,7 +1422,7 @@ public class MainActivity extends Activity {
                 Math.max(-1, Math.min(3, prefs.getInt("frameskip", -1))), null);
         boolSetting(box, p, "jit", DeviceCompat.jitAvailable()
                 ? "JIT (compilación rápida)"
-                : "JIT (no disponible en " + DeviceCompat.primaryAbi() + ")",
+                : "JIT (no disponible en " + DeviceCompat.effectiveAbi() + ")",
                 DeviceCompat.jitAvailable());
         choiceSetting(box, p, "jit_block", "Bloque JIT",
                 new String[]{"8", "16", "32"}, new int[]{8, 16, 32}, 32, null);
