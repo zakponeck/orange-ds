@@ -83,7 +83,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.8: editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -424,7 +424,8 @@ public class EmulatorActivity extends Activity {
             int left, topInset, right, bottom;
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(
-                        WindowInsets.Type.systemBars());
+                        WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
                 left = bars.left; topInset = bars.top; right = bars.right; bottom = bars.bottom;
             } else {
                 left = insets.getSystemWindowInsetLeft();
@@ -646,10 +647,10 @@ public class EmulatorActivity extends Activity {
         grid.setMotionEventSplittingEnabled(true);
         grid.setClipChildren(false);
         grid.setClipToPadding(false);
-        grid.addView(row(null, btn("▲", UP, 44, 42, "btn_up", "dpad"), null));
-        grid.addView(row(btn("◀", LEFT, 44, 42, "btn_left", "dpad"), null,
-                btn("▶", RIGHT, 44, 42, "btn_right", "dpad")));
-        grid.addView(row(null, btn("▼", DOWN, 44, 42, "btn_down", "dpad"), null));
+        grid.addView(row(null, btn("▲", UP, 48, 48, "btn_up", "dpad"), null));
+        grid.addView(row(btn("◀", LEFT, 48, 48, "btn_left", "dpad"), null,
+                btn("▶", RIGHT, 48, 48, "btn_right", "dpad")));
+        grid.addView(row(null, btn("▼", DOWN, 48, 48, "btn_down", "dpad"), null));
         return grid;
     }
 
@@ -659,10 +660,10 @@ public class EmulatorActivity extends Activity {
         grid.setMotionEventSplittingEnabled(true);
         grid.setClipChildren(false);
         grid.setClipToPadding(false);
-        grid.addView(row(null, btn("X", X, 44, 42, "btn_x", "abxy"), null));
-        grid.addView(row(btn("Y", Y, 44, 42, "btn_y", "abxy"), null,
-                btn("A", A, 44, 42, "btn_a", "abxy")));
-        grid.addView(row(null, btn("B", B, 44, 42, "btn_b", "abxy"), null));
+        grid.addView(row(null, btn("X", X, 48, 48, "btn_x", "abxy"), null));
+        grid.addView(row(btn("Y", Y, 48, 48, "btn_y", "abxy"), null,
+                btn("A", A, 48, 48, "btn_a", "abxy")));
+        grid.addView(row(null, btn("B", B, 48, 48, "btn_b", "abxy"), null));
         return grid;
     }
 
@@ -680,7 +681,7 @@ public class EmulatorActivity extends Activity {
 
     private View emptyCell() {
         View v = new View(this);
-        v.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(42)));
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         return v;
     }
 
@@ -707,6 +708,9 @@ public class EmulatorActivity extends Activity {
         b.setTextColor(Color.WHITE);
         b.setTextSize(label.length() > 2 ? 13 : 16);
         b.setLineSpacing(0, 1f);
+        b.setMaxLines(1);
+        b.setEllipsize(null);
+        b.setIncludeFontPadding(false);
         b.setGravity(Gravity.CENTER);
         b.setBackground(buttonBg());
         b.setMinWidth(0);
@@ -977,6 +981,8 @@ public class EmulatorActivity extends Activity {
         editorLabel.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         editorLabel.setPadding(dp(6), 0, dp(6), 0);
         editorLabel.setMaxLines(2);
+        editorLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        editorLabel.setLineSpacing(0, 1.12f);
         editorBar.addView(editorLabel, new LinearLayout.LayoutParams(
                 dp(150), LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -1547,6 +1553,7 @@ public class EmulatorActivity extends Activity {
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
         loadScreenLayout();
+        if (rootView != null) rootView.requestApplyInsets();
         if (rootView != null) rootView.post(() -> {
             applyControlLayout();
             highlightSelectedControl();
@@ -2725,7 +2732,7 @@ public class EmulatorActivity extends Activity {
     }
     private void maybeCheckThermal() {
         long now = System.currentTimeMillis();
-        if (now - lastThermalCheckMs < 5000) return;
+        if (now - lastThermalCheckMs < 10000) return;
         lastThermalCheckMs = now;
         updateBattery();
         boolean hot = thermalStatus >= 3 || batteryTempTenths >= 450;
@@ -3413,7 +3420,7 @@ public class EmulatorActivity extends Activity {
         while (running) {
             if (paused) {
                 if (audioGateWasOpen) { flushAudioQueue(); audioGateWasOpen = false; }
-                try { Thread.sleep(120); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(180); } catch (InterruptedException ignored) {}
                 next = System.nanoTime();
                 fpsStart = next;
                 coreFrames = 0;
@@ -3511,7 +3518,7 @@ public class EmulatorActivity extends Activity {
 
             coreFrames++;
             frameIndex++;
-            if (frameIndex % 60 == 0) ensureAudioPlaying();
+            if (frameIndex % 120 == 0) ensureAudioPlaying();
             maybeCaptureRewind();
             maybeCaptureGifFrame();
             maybeCaptureMp4Frame();
@@ -3548,12 +3555,14 @@ public class EmulatorActivity extends Activity {
                 if (batteryTempTenths > 0)
                     hud.append(String.format(Locale.US, " · %.1f°C", batteryTempTenths / 10.0));
                 if (thermalLimited) hud.append(" · calor: salto auto");
-                hudText = hud.toString();
+                String nextHud = hud.toString();
+                boolean hudChanged = !nextHud.equals(hudText);
+                hudText = nextHud;
                 coreFrames = 0;
                 displayedFrames = 0;
                 fpsStart = now;
-                if (++hudTicks % 10 == 0) updateBattery();
-                if (showFps || batteryHud || gifRecording || mp4Recording)
+                if (++hudTicks % 20 == 0) updateBattery();
+                if (hudChanged && (showFps || batteryHud || gifRecording || mp4Recording))
                     gameView.postInvalidate();
             }
 
@@ -3739,6 +3748,8 @@ public class EmulatorActivity extends Activity {
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         b.setLineSpacing(0, 1.12f);
+        b.setMaxLines(2);
+        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setMinHeight(dp(52));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.rgb(52, 36, 22));

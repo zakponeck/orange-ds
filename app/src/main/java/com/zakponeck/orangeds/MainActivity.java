@@ -163,7 +163,8 @@ public class MainActivity extends Activity {
             int left, top, right, bottom;
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(
-                        WindowInsets.Type.systemBars());
+                        WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
                 left = bars.left; top = bars.top; right = bars.right; bottom = bars.bottom;
             } else {
                 left = insets.getSystemWindowInsetLeft();
@@ -189,6 +190,8 @@ public class MainActivity extends Activity {
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         page.addView(title);
 
         TextView subtitle = new TextView(this);
@@ -196,6 +199,8 @@ public class MainActivity extends Activity {
         subtitle.setTextColor(Color.rgb(220, 205, 190));
         subtitle.setTextSize(14);
         subtitle.setLineSpacing(0, 1.15f);
+        subtitle.setMaxLines(2);
+        subtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         subtitle.setPadding(0, dp(2), 0, dp(8));
         page.addView(subtitle);
 
@@ -236,6 +241,8 @@ public class MainActivity extends Activity {
         countLabel.setTextColor(Color.rgb(220, 205, 190));
         countLabel.setTextSize(14);
         countLabel.setLineSpacing(0, 1.15f);
+        countLabel.setMaxLines(2);
+        countLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
         countLabel.setPadding(0, dp(8), 0, dp(8));
         countLabel.setText("⏳ Cargando biblioteca…");
         page.addView(countLabel);
@@ -284,7 +291,7 @@ public class MainActivity extends Activity {
             search.setText("");
             refresh();
         });
-        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(52), dp(52));
         clearLp.setMargins(dp(8), 0, 0, 0);
         searchRow.addView(clearSearch, clearLp);
         page.addView(searchRow);
@@ -454,6 +461,8 @@ public class MainActivity extends Activity {
         b.setTextColor(Color.WHITE);
         b.setTextSize(15);
         b.setLineSpacing(0, 1.12f);
+        b.setMaxLines(2);
+        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setGravity(Gravity.CENTER);
         b.setPadding(dp(12), dp(10), dp(12), dp(10));
         b.setMinWidth(dp(48));
@@ -503,6 +512,8 @@ public class MainActivity extends Activity {
         b.setAllCaps(false);
         b.setTextColor(selected ? Color.rgb(35, 20, 8) : Color.WHITE);
         b.setTextSize(14);
+        b.setMaxLines(1);
+        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setTypeface(selected ? android.graphics.Typeface.DEFAULT_BOLD
                 : android.graphics.Typeface.DEFAULT);
         b.setGravity(Gravity.CENTER);
@@ -679,6 +690,7 @@ public class MainActivity extends Activity {
         name.setTextSize(17);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         name.setLineSpacing(0, 1.12f);
         texts.addView(name);
         TextView info = new TextView(this);
@@ -690,6 +702,8 @@ public class MainActivity extends Activity {
         info.setTextColor(Color.rgb(220, 205, 190));
         info.setTextSize(12);
         info.setLineSpacing(0, 1.15f);
+        info.setMaxLines(2);
+        info.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(info);
         card.addView(texts, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -777,7 +791,7 @@ public class MainActivity extends Activity {
 
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
-        if (grid != null) refresh(false); // columnas según el nuevo ancho
+        if (grid != null) grid.post(() -> refresh(false)); // columnas según el nuevo ancho
     }
 
     static String baseNameOf(File f) {
@@ -1013,6 +1027,8 @@ public class MainActivity extends Activity {
         t.setTextSize(size);
         if (bold) t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         t.setLineSpacing(0, 1.12f);
+        t.setMaxLines(2);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         return t;
     }
 
