@@ -15,7 +15,7 @@ import java.nio.IntBuffer;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-// Orange DS v2.11: presentación por GPU con OpenGL ES 3.0.
+// Orange DS v2.12: buffers reutilizados por frame; sobre v2.11: presentación por GPU con OpenGL ES 3.0.
 //
 // Honesto: esto NO es el renderer OpenGL interno de melonDS ni sube la
 // resolución interna 3D. Ese renderer del núcleo libretro pide contexto
@@ -45,9 +45,13 @@ final class GlPresentationView extends GLSurfaceView {
 
     private final RendererImpl renderer;
     private volatile boolean failed = false;
+    private final float clearR, clearG, clearB;
 
-    GlPresentationView(Context ctx, FrameSource source) {
+    GlPresentationView(Context ctx, FrameSource source, int clearColor) {
         super(ctx);
+        clearR = android.graphics.Color.red(clearColor) / 255f;
+        clearG = android.graphics.Color.green(clearColor) / 255f;
+        clearB = android.graphics.Color.blue(clearColor) / 255f;
         setEGLContextClientVersion(3);
         setEGLConfigChooser(8, 8, 8, 0, 0, 0);
         renderer = new RendererImpl(source);
@@ -105,6 +109,9 @@ final class GlPresentationView extends GLSurfaceView {
         private int viewW = 1, viewH = 1;
         private int texW = 0, texH = 0, lastFilter = -1;
         private int[] pixels = new int[1024 * 512];
+        // v2.12: reutilizados; antes IntBuffer.wrap y float[24] por frame.
+        private final IntBuffer pixelBuf = IntBuffer.wrap(pixels);
+        private final float[] quad = new float[24];
         private final FloatBuffer verts = ByteBuffer
                 .allocateDirect(6 * 4 * 4).order(ByteOrder.nativeOrder())
                 .asFloatBuffer();
@@ -169,7 +176,7 @@ final class GlPresentationView extends GLSurfaceView {
 
         @Override public void onDrawFrame(GL10 gl) {
             // Fondo igual al de GameView para que no se note el cambio.
-            GLES30.glClearColor(16 / 255f, 10 / 255f, 6 / 255f, 1f);
+            GLES30.glClearColor(clearR, clearG, clearB, 1f);
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
             if (failed || program == 0) return;
             try {
@@ -206,7 +213,9 @@ final class GlPresentationView extends GLSurfaceView {
                             | ((p & 0x00FF0000) >> 16)
                             | ((p & 0x000000FF) << 16);
                 }
-                IntBuffer buf = IntBuffer.wrap(pixels, 0, fw * fh);
+                IntBuffer buf = pixelBuf;
+                buf.position(0);
+                buf.limit(fw * fh);
                 if (fw != texW || fh != texH) {
                     GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0,
                             GLES30.GL_RGBA, fw, fh, 0,
@@ -246,14 +255,13 @@ final class GlPresentationView extends GLSurfaceView {
                     float x1 = dst.right * 2f / viewW - 1f;
                     float y0 = 1f - dst.bottom * 2f / viewH;
                     float y1 = 1f - dst.top * 2f / viewH;
-                    float[] v = {
-                            x0, y0, 0f, v1,
-                            x1, y0, 1f, v1,
-                            x0, y1, 0f, v0,
-                            x0, y1, 0f, v0,
-                            x1, y0, 1f, v1,
-                            x1, y1, 1f, v0,
-                    };
+                    float[] v = quad;
+                    v[0] = x0; v[1] = y0; v[2] = 0f; v[3] = v1;
+                    v[4] = x1; v[5] = y0; v[6] = 1f; v[7] = v1;
+                    v[8] = x0; v[9] = y1; v[10] = 0f; v[11] = v0;
+                    v[12] = x0; v[13] = y1; v[14] = 0f; v[15] = v0;
+                    v[16] = x1; v[17] = y0; v[18] = 1f; v[19] = v1;
+                    v[20] = x1; v[21] = y1; v[22] = 1f; v[23] = v0;
                     verts.clear();
                     verts.put(v);
                     verts.flip();
@@ -270,13 +278,16 @@ final class GlPresentationView extends GLSurfaceView {
         }
     }
 
-    /** Bitmap destino de copyFramePixels: reutiliza el arreglo dado. */
-    static int[] pixelsFrom(Bitmap bmp, int w, int h, int[] reuse) {
+    /** Bitmap destino de copyFramePixels: reutiliza los arreglos dados. */
+    static int[] pixelsFrom(Bitmap bmp, int w, int h, int[] reuse,
+                            int[] whOut) {
         if (bmp == null || w <= 0 || h <= 0) return null;
         w = Math.min(w, bmp.getWidth());
         h = Math.min(h, bmp.getHeight());
         if (reuse == null || reuse.length < w * h) return null;
         bmp.getPixels(reuse, 0, w, 0, 0, w, h);
-        return new int[]{w, h};
+        whOut[0] = w;
+        whOut[1] = h;
+        return whOut;
     }
 }

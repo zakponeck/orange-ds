@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.12: pulido de interfaz/rendimiento (sin cambios de núcleo ni audio).
 # v2.11: voz PCM real (parche ORANGE_DS_MIC_PCM abajo) sobre v2.10.
 # v2.10: .so de 64 bits alineadas a página de 16 KB (equipos Android
 # 15+ con página de 16 KB; en 4 KB sigue funcionando igual) y

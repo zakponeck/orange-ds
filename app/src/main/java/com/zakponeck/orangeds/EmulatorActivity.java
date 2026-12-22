@@ -83,7 +83,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.11: voz real PCM al núcleo (parche ORANGE_DS_MIC_PCM), presentación OpenGL ES 3.0 opcional con filtros en shader (no renderer interno: ese pide GL core 3.1/GLSL 140 de escritorio), RetroAchievements local en juego evaluando MemAddr sobre MainRAM, diagnóstico STUN/NAT para online e intento guardado de estados DSi con respaldo; sobre v2.10: compatibilidad/optimización real (ABI efectiva y página 16 KB en DeviceCompat, .so 64 bits alineadas a 16 KB, perfil Auto adaptativo por gama, Commons Compress 1.27.1/IO 2.22.0, créditos en Ajustes); sobre v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.12: pulido (tema propio, área táctil mínima 48 dp aunque achiques el control, pantallas/HUD respetan notch e insets, textos de ajustes completos, menos asignaciones por frame en Canvas/GL y HUD solo si se ve); sobre v2.11: voz real PCM al núcleo (parche ORANGE_DS_MIC_PCM), presentación OpenGL ES 3.0 opcional con filtros en shader (no renderer interno: ese pide GL core 3.1/GLSL 140 de escritorio), RetroAchievements local en juego evaluando MemAddr sobre MainRAM, diagnóstico STUN/NAT para online e intento guardado de estados DSi con respaldo; sobre v2.10: compatibilidad/optimización real (ABI efectiva y página 16 KB en DeviceCompat, .so 64 bits alineadas a 16 KB, perfil Auto adaptativo por gama, Commons Compress 1.27.1/IO 2.22.0, créditos en Ajustes); sobre v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -124,6 +124,10 @@ public class EmulatorActivity extends Activity {
     private String romPath;
     private File saveFile;
     private SharedPreferences prefs;
+    private UiTheme theme = UiTheme.of(0);
+    // Insets seguros (barras + cutout) para pantallas y HUD: en
+    // horizontal el notch quedaba encima de una pantalla.
+    private volatile int safeLeft, safeTop, safeRight, safeBottom;
 
     // Bitmaps con sitio para el frame híbrido (772x384) y margen.
     private final Bitmap[] bitmaps = {
@@ -307,6 +311,13 @@ public class EmulatorActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("orange_ds", MODE_PRIVATE);
+        theme = UiTheme.load(prefs);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         String romExtra = getIntent() != null ? getIntent().getStringExtra("rom") : null;
@@ -316,7 +327,7 @@ public class EmulatorActivity extends Activity {
         loadPrefs();
         multiplayerRoom = new MultiplayerRoom(romName);
         loadScreenLayout();
-        for (Bitmap b : bitmaps) { b.setHasAlpha(false); b.eraseColor(Color.rgb(16, 10, 6)); }
+        for (Bitmap b : bitmaps) { b.setHasAlpha(false); b.eraseColor(theme.gameBg); }
 
         romPath = romExtra;
         File rom = new File(romPath);
@@ -326,7 +337,7 @@ public class EmulatorActivity extends Activity {
 
         ControlRoot root = new ControlRoot(this);
         rootView = root;
-        root.setBackgroundColor(Color.rgb(16, 10, 6));
+        root.setBackgroundColor(theme.gameBg);
         root.setMotionEventSplittingEnabled(true);
         root.setClipChildren(false);
         root.setClipToPadding(false);
@@ -335,28 +346,41 @@ public class EmulatorActivity extends Activity {
         // llevando tacto/HUD/lupa). Apagada por defecto; si el contexto
         // ES 3.0 falla, GameView vuelve al Canvas y avisa una vez.
         glView = new GlPresentationView(this, new GlPresentationView.FrameSource() {
+            // v2.12: arreglos reutilizados; antes cada frame GL creaba
+            // Rect[], Rect x2, int[] x2 en el hilo de render.
+            private final int[] wh = new int[2];
+            private final Rect[] rects2 = {new Rect(), new Rect()};
+            private final Rect[] rects1 = {new Rect()};
+            private final int[] halves = new int[2];
             @Override public int[] copyFramePixels(int[] reuse) {
                 synchronized (bitmapLock) {
                     return GlPresentationView.pixelsFrom(
-                            bitmaps[frontBitmap], frameW, frameH, reuse);
+                            bitmaps[frontBitmap], frameW, frameH, reuse, wh);
                 }
             }
             @Override public Rect[] screenRects() {
-                if (screenMode == 0)
-                    return new Rect[]{new Rect(screenRectTop),
-                            new Rect(screenRectBottom)};
-                return new Rect[]{new Rect(wholeRect)};
+              synchronized (bitmapLock) {
+                if (screenMode == 0) {
+                    rects2[0].set(screenRectTop);
+                    rects2[1].set(screenRectBottom);
+                    return rects2;
+                }
+                rects1[0].set(wholeRect);
+                return rects1;
+              }
             }
             @Override public int[] sourceHalves() {
                 if (screenMode != 0) return null;
                 int bottom = bottomHalfIndex();
-                return new int[]{1 - bottom, bottom};
+                halves[0] = 1 - bottom;
+                halves[1] = bottom;
+                return halves;
             }
             @Override public int filter() { return filter; }
             @Override public int presentationScale() {
                 return presentationScale;
             }
-        });
+        }, theme.gameBg);
         glView.setVisibility(glEnabled ? View.VISIBLE : View.GONE);
         root.addView(glView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -472,6 +496,8 @@ public class EmulatorActivity extends Activity {
                 right = insets.getSystemWindowInsetRight();
                 bottom = insets.getSystemWindowInsetBottom();
             }
+            safeLeft = left; safeTop = topInset;
+            safeRight = right; safeBottom = bottom;
             top.setPadding(dp(8) + left, dp(6) + topInset, dp(8) + right, 0);
             controls.setPadding(dp(6) + left, dp(4), dp(6) + right, dp(8) + bottom);
             if (editorScroll != null) {
@@ -483,6 +509,7 @@ public class EmulatorActivity extends Activity {
                 editorScroll.setLayoutParams(elp);
             }
             root.post(this::applyControlLayout);
+            if (gameView != null) gameView.postInvalidate();
             return insets;
         });
         root.requestApplyInsets();
@@ -742,11 +769,11 @@ public class EmulatorActivity extends Activity {
 
     private StateListDrawable buttonBg() {
         GradientDrawable normal = new GradientDrawable();
-        normal.setColor(Color.argb(150, 40, 26, 16));
+        normal.setColor(theme.controlBgArgb(150));
         normal.setCornerRadius(dp(12));
-        normal.setStroke(dp(1), Color.argb(200, 255, 150, 40));
+        normal.setStroke(dp(1), theme.accentArgb(200));
         GradientDrawable pressed = new GradientDrawable();
-        pressed.setColor(Color.argb(220, 255, 130, 20));
+        pressed.setColor(theme.accentArgb(220));
         pressed.setCornerRadius(dp(12));
         pressed.setStroke(dp(1), Color.WHITE);
         StateListDrawable states = new StateListDrawable();
@@ -768,8 +795,8 @@ public class EmulatorActivity extends Activity {
         b.setIncludeFontPadding(false);
         b.setGravity(Gravity.CENTER);
         b.setBackground(buttonBg());
-        b.setMinWidth(0);
-        b.setMinHeight(0);
+        b.setMinWidth(dp(48));
+        b.setMinHeight(dp(48));
         b.setPadding(0, 0, 0, 0);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
         lp.setMargins(dp(2), dp(2), dp(2), dp(2));
@@ -1022,9 +1049,9 @@ public class EmulatorActivity extends Activity {
         editorBar.setGravity(Gravity.CENTER_VERTICAL);
         editorBar.setPadding(dp(6), dp(4), dp(6), dp(4));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.argb(225, 32, 20, 12));
+        bg.setColor(theme.controlBgArgb(225));
         bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), Color.argb(220, 255, 150, 40));
+        bg.setStroke(dp(1), theme.accentArgb(220));
         editorBar.setBackground(bg);
         editorBar.setClipChildren(false);
         editorBar.setClipToPadding(false);
@@ -1035,11 +1062,9 @@ public class EmulatorActivity extends Activity {
         editorLabel.setTextSize(13);
         editorLabel.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         editorLabel.setPadding(dp(6), 0, dp(6), 0);
-        editorLabel.setMaxLines(2);
-        editorLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
         editorLabel.setLineSpacing(0, 1.12f);
         editorBar.addView(editorLabel, new LinearLayout.LayoutParams(
-                dp(150), LinearLayout.LayoutParams.WRAP_CONTENT));
+                dp(170), LinearLayout.LayoutParams.WRAP_CONTENT));
 
         editorModeBtn = editorButton("Grupo", v -> {
             editIndividual = !editIndividual;
@@ -1129,7 +1154,7 @@ public class EmulatorActivity extends Activity {
         GradientDrawable outline = new GradientDrawable();
         outline.setColor(Color.TRANSPARENT);
         outline.setCornerRadius(dp(14));
-        outline.setStroke(dp(3), Color.rgb(255, 190, 60));
+        outline.setStroke(dp(3), theme.accentSoft);
         view.setForeground(outline);
         ViewParent parent = view.getParent();
         if (parent instanceof ViewGroup) ((ViewGroup) parent).bringChildToFront(view);
@@ -1242,7 +1267,28 @@ public class EmulatorActivity extends Activity {
                 if (visualBounds(button).contains(Math.round(x), Math.round(y)))
                     return key;
             }
-            return null;
+            // v2.12 área táctil mínima de 48 dp: si el usuario achicó un
+            // control por debajo de 48 dp, el toque sigue contando en un
+            // cuadrado de 48 dp centrado en el botón. Entre vecinos que
+            // se solapan gana el centro más cercano, no el orden de lista,
+            // para no robarle el toque a la cruceta/ABXY de al lado.
+            int minTouch = dp(48);
+            String best = null;
+            double bestDist = Double.MAX_VALUE;
+            for (String key : keys) {
+                Button button = editableButtons.get(key);
+                if (button == null || button.getVisibility() != View.VISIBLE) continue;
+                Rect b = visualBounds(button);
+                if (b.width() >= minTouch && b.height() >= minTouch) continue;
+                float cx = b.exactCenterX(), cy = b.exactCenterY();
+                float halfW = Math.max(b.width(), minTouch) / 2f;
+                float halfH = Math.max(b.height(), minTouch) / 2f;
+                if (Math.abs(x - cx) > halfW || Math.abs(y - cy) > halfH)
+                    continue;
+                double dist = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (dist < bestDist) { bestDist = dist; best = key; }
+            }
+            return best;
         }
 
         private boolean insideEditorBar(float x, float y) {
@@ -1285,6 +1331,16 @@ public class EmulatorActivity extends Activity {
             // la posición en raíz sumando el rectángulo visual.
             Rect bounds = visualBounds(button);
             event.offsetLocation(-bounds.left, -bounds.top);
+            if (!editMode && event.getPointerCount() > 0) {
+                // Toque en el área expandida de 48 dp: se lleva dentro del
+                // botón para que también cuente como clic (menú/macro),
+                // no solo como pulsación. Editando no se toca: el arrastre
+                // necesita la posición real.
+                float lx = event.getX(0), ly = event.getY(0);
+                float cx = Math.max(0f, Math.min(button.getWidth() - 1f, lx));
+                float cy = Math.max(0f, Math.min(button.getHeight() - 1f, ly));
+                if (cx != lx || cy != ly) event.offsetLocation(cx - lx, cy - ly);
+            }
             try {
                 return button.dispatchTouchEvent(event);
             } finally {
@@ -1608,6 +1664,7 @@ public class EmulatorActivity extends Activity {
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
         loadScreenLayout();
+        hideSystemBars();
         if (rootView != null) rootView.requestApplyInsets();
         if (rootView != null) rootView.post(() -> {
             applyControlLayout();
@@ -2910,9 +2967,9 @@ public class EmulatorActivity extends Activity {
         notes.setGravity(Gravity.TOP | Gravity.START);
         notes.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.rgb(43, 30, 20));
+        bg.setColor(theme.surface);
         bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        bg.setStroke(dp(1), theme.accentArgb(120));
         notes.setBackground(bg);
         box.addView(notes);
         ScrollView scroll = new ScrollView(this);
@@ -3014,7 +3071,7 @@ public class EmulatorActivity extends Activity {
                 + "rcheevos en el núcleo no se envían a "
                 + "retroachievements.org ni cuentan oficiales.\n\n"
                 + raStatusText());
-        intro.setTextColor(Color.rgb(220, 200, 180));
+        intro.setTextColor(theme.textMuted);
         intro.setTextSize(14);
         intro.setLineSpacing(0, 1.2f);
         box.addView(intro);
@@ -3204,14 +3261,14 @@ public class EmulatorActivity extends Activity {
                                boolean password) {
         TextView t = new TextView(this);
         t.setText(label);
-        t.setTextColor(Color.rgb(255, 190, 120));
+        t.setTextColor(theme.accentSoft);
         t.setTextSize(13);
         t.setPadding(dp(4), dp(10), dp(4), dp(2));
         box.addView(t);
         EditText e = new EditText(this);
         e.setText(value == null ? "" : value);
         e.setTextColor(Color.WHITE);
-        e.setHintTextColor(Color.rgb(170, 150, 130));
+        e.setHintTextColor(theme.textFaint);
         e.setTextSize(16);
         e.setSingleLine(true);
         e.setMinHeight(dp(52));
@@ -3220,9 +3277,9 @@ public class EmulatorActivity extends Activity {
             e.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.rgb(43, 30, 20));
+        bg.setColor(theme.surface);
         bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        bg.setStroke(dp(1), theme.accentArgb(120));
         e.setBackground(bg);
         box.addView(e);
         return e;
@@ -3236,7 +3293,7 @@ public class EmulatorActivity extends Activity {
         intro.setText("Mismo Wi-Fi: uno crea la sala y el otro se une con el código, "
                 + "sin IP. Internet/VPN: el invitado pone la IP pública o VPN "
                 + "del anfitrión. Luego entren al multijugador dentro del juego.");
-        intro.setTextColor(Color.rgb(220, 200, 180));
+        intro.setTextColor(theme.textMuted);
         intro.setTextSize(14);
         intro.setLineSpacing(0, 1.2f);
         box.addView(intro);
@@ -3869,7 +3926,11 @@ public class EmulatorActivity extends Activity {
             if (analogRx != 0 || analogRy != 0) {
                 stylusFx = Math.max(0f, Math.min(1f, stylusFx + analogRx * 0.02f));
                 stylusFy = Math.max(0f, Math.min(1f, stylusFy + analogRy * 0.02f));
-                if (gameView != null) gameView.postInvalidate();
+                // Solo repintar si el cursor se ve; si no, el frame del
+                // juego ya repinta y esto era un invalidate extra/frame.
+                if (gameView != null
+                        && (padStylusVisible || effectiveBtn[TOUCHBTN]))
+                    gameView.postInvalidate();
             }
             if (effectiveBtn[TOUCHBTN]
                     && (gameView == null || gameView.touchPointer < 0)) {
@@ -3950,6 +4011,14 @@ public class EmulatorActivity extends Activity {
                 double fps = coreFrames * 1e9 / (now - fpsStart);
                 double shown = displayedFrames * 1e9 / (now - fpsStart);
                 fpsRatio = fps / coreFps / speedFactor;
+                // v2.12: sin HUD visible ni grabación no se formatea
+                // texto cada 500 ms; fpsRatio sí se sigue calculando
+                // porque lo usa el frameskip automático.
+                if (!showFps && !batteryHud && !gifRecording && !mp4Recording) {
+                    coreFrames = 0;
+                    displayedFrames = 0;
+                    fpsStart = now;
+                } else {
                 double speedPct = fps / coreFps * 100.0;
                 String skipLabel = frameskipMode < 0
                         ? "auto " + currentSkip
@@ -3970,9 +4039,12 @@ public class EmulatorActivity extends Activity {
                 coreFrames = 0;
                 displayedFrames = 0;
                 fpsStart = now;
-                if (++hudTicks % 20 == 0) updateBattery();
-                if (hudChanged && (showFps || batteryHud || gifRecording || mp4Recording))
+                // La batería la refresca maybeCheckThermal cada 10 s;
+                // aquí se duplicaba la misma consulta.
+                hudTicks++;
+                if (hudChanged)
                     gameView.postInvalidate();
+                }
             }
 
             next += Math.round(targetNs / speedFactor);
@@ -4143,7 +4215,7 @@ public class EmulatorActivity extends Activity {
     private TextView sectionLabel(String text) {
         TextView t = new TextView(this);
         t.setText(text);
-        t.setTextColor(Color.rgb(255, 150, 40));
+        t.setTextColor(theme.accent);
         t.setTextSize(14);
         t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         t.setPadding(dp(4), dp(14), dp(4), dp(4));
@@ -4157,13 +4229,13 @@ public class EmulatorActivity extends Activity {
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         b.setLineSpacing(0, 1.12f);
-        b.setMaxLines(2);
-        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Texto completo: con letra grande la etiqueta crece en alto
+        // en vez de cortarse con puntos suspensivos.
         b.setMinHeight(dp(52));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.rgb(52, 36, 22));
+        bg.setColor(theme.settingsBtn);
         bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), Color.argb(140, 255, 150, 40));
+        bg.setStroke(dp(1), theme.accentArgb(140));
         b.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -4194,6 +4266,7 @@ public class EmulatorActivity extends Activity {
     }
 
     private void showSettings() {
+        updateBattery();
         paused = true;
         settingsOpen = true;
         clearInputs();
@@ -4273,8 +4346,10 @@ public class EmulatorActivity extends Activity {
                 + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
                 + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
                 + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0). "
-                + "Sin juegos ni BIOS incluidos.");
-        rendererNote.setTextColor(Color.rgb(200, 180, 160));
+                + "Sin juegos ni BIOS incluidos.\n"
+                + "Tema de la interfaz: " + theme.name()
+                + " (se cambia en Ajustes de la biblioteca).");
+        rendererNote.setTextColor(theme.textMuted);
         rendererNote.setTextSize(13);
         rendererNote.setLineSpacing(0, 1.2f);
         rendererNote.setPadding(dp(4), dp(6), dp(4), dp(2));
@@ -4515,7 +4590,7 @@ public class EmulatorActivity extends Activity {
                 if (glEnabled) glView.requestRender();
             }
             gameView.setBackgroundColor(glEnabled ? Color.TRANSPARENT
-                    : Color.rgb(16, 10, 6));
+                    : theme.gameBg);
             refresh.run(); gameView.postInvalidate();
             toast(glEnabled
                     ? "Presentación GPU OpenGL ES 3.0 activada"
@@ -4802,9 +4877,9 @@ public class EmulatorActivity extends Activity {
             rowView.setContentDescription((saving ? "Guardar en estado " : "Cargar estado ")
                     + slot + (f.exists() ? ", ocupado" : ", vacío"));
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.rgb(52, 36, 22));
+            bg.setColor(theme.settingsBtn);
             bg.setCornerRadius(dp(10));
-            bg.setStroke(dp(1), Color.argb(140, 255, 150, 40));
+            bg.setStroke(dp(1), theme.accentArgb(140));
             rowView.setBackground(bg);
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -4815,7 +4890,7 @@ public class EmulatorActivity extends Activity {
             ImageView thumb = new ImageView(this);
             thumb.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(48)));
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            thumb.setBackgroundColor(Color.rgb(58, 36, 18));
+            thumb.setBackgroundColor(theme.surfaceAlt);
             thumb.setContentDescription("Miniatura del estado " + slot);
             File thumbFile = stateFile(".state" + slot + ".png");
             if (f.exists() && thumbFile.exists()) {
@@ -4886,7 +4961,7 @@ public class EmulatorActivity extends Activity {
         edit.setTextSize(14);
         edit.setLineSpacing(0, 1.15f);
         edit.setTextColor(Color.WHITE);
-        edit.setHintTextColor(Color.rgb(190, 175, 160));
+        edit.setHintTextColor(theme.textFaint);
         edit.setPadding(dp(14), dp(12), dp(14), dp(12));
         new AlertDialog.Builder(this)
                 .setTitle("🃏 Trucos Action Replay")
@@ -4917,7 +4992,7 @@ public class EmulatorActivity extends Activity {
         edit.setTextSize(14);
         edit.setLineSpacing(0, 1.15f);
         edit.setTextColor(Color.WHITE);
-        edit.setHintTextColor(Color.rgb(190, 175, 160));
+        edit.setHintTextColor(theme.textFaint);
         edit.setPadding(dp(14), dp(12), dp(14), dp(12));
         new AlertDialog.Builder(this)
                 .setTitle("✏ Macro")
@@ -4942,7 +5017,7 @@ public class EmulatorActivity extends Activity {
         note.setText("Toca una acción y pulsa el botón del mando. "
                 + "Analógico izquierdo = cruceta, derecho = stylus "
                 + "(con R3/touch para tocar), gatillos = mic/swap.");
-        note.setTextColor(Color.rgb(200, 180, 160));
+        note.setTextColor(theme.textMuted);
         note.setTextSize(13);
         note.setLineSpacing(0, 1.2f);
         box.addView(note);
@@ -5113,6 +5188,24 @@ public class EmulatorActivity extends Activity {
         private final Paint loupePaint = new Paint();
         private int vignetteW = -1, vignetteH = -1, vignetteX = -1, vignetteY = -1;
         private final Rect srcTop = new Rect(), srcBottom = new Rect();
+        // v2.12: reutilizados por frame (antes Rect/RectF/float[] nuevos
+        // en cada onDraw, justo en el camino caliente).
+        private final RectF hudRect = new RectF();
+        private final Rect loupeSrc = new Rect(), loupeDst = new Rect();
+        private final float[] stylusPos = new float[2];
+        private float density = getResources().getDisplayMetrics().density;
+        private String hudMeasuredText = null;
+        private float hudMeasuredWidth = 0, hudMeasuredSize = 0;
+        private int hudMeasuredCw = -1;
+
+        private int dpx(int v) { return Math.round(v * density); }
+
+        @Override protected void onConfigurationChanged(
+                android.content.res.Configuration c) {
+            super.onConfigurationChanged(c);
+            density = getResources().getDisplayMetrics().density;
+            hudMeasuredText = null;
+        }
         private int touchPointer = -1;
         private float fingerX = -1, fingerY = -1;
         private float lastEditX, lastEditY, lastPinchDist;
@@ -5123,7 +5216,7 @@ public class EmulatorActivity extends Activity {
             setContentDescription("Pantallas del juego; la inferior es táctil (stylus)");
             // Con presentación GL, fondo transparente para no taparla.
             setBackgroundColor(glEnabled ? Color.TRANSPARENT
-                    : Color.rgb(16, 10, 6));
+                    : theme.gameBg);
             hudPaint.setColor(Color.rgb(140, 255, 140));
             hudPaint.setTextSize(dp(14));
             hudPaint.setFakeBoldText(true);
@@ -5131,22 +5224,27 @@ public class EmulatorActivity extends Activity {
             borderPaint.setStyle(Paint.Style.STROKE);
         }
 
-        private Rect panelRect(int idx, int cw, int ch, int w, int h) {
+        private Rect panelRect(int idx, int cw, int ch, int w, int h,
+                               Rect out) {
             boolean land = cw > ch;
-            int reservedBottom = land ? 0 : dp(150);
-            int topReserve = land ? dp(4) : dp(52);
+            // Área segura v2.12: notch/barras fuera de las pantallas.
+            int availW = Math.max(1, cw - safeLeft - safeRight);
+            int reservedBottom = land ? safeBottom
+                    : Math.max(dpx(150), safeBottom + dpx(8));
+            int topReserve = Math.max(land ? dpx(4) : dpx(52),
+                    safeTop + dpx(4));
             int availH = Math.max(1, ch - reservedBottom - topReserve);
             float scale;
             int baseCx, baseCy;
             if (land) {
                 // Base horizontal: lado a lado. 100% = cada pantalla llena
                 // media pantalla de ancho (o todo el alto útil).
-                scale = Math.min((cw / 2f) / w, availH / (h / 2f));
-                baseCx = cw * (idx == 0 ? 1 : 3) / 4;
+                scale = Math.min((availW / 2f) / w, availH / (h / 2f));
+                baseCx = safeLeft + availW * (idx == 0 ? 1 : 3) / 4;
                 baseCy = topReserve + availH / 2;
             } else {
-                scale = Math.min(cw / (float) w, availH / (float) h);
-                baseCx = cw / 2;
+                scale = Math.min(availW / (float) w, availH / (float) h);
+                baseCx = safeLeft + availW / 2;
                 int baseDh = Math.max(1, (int) (h * scale));
                 int baseDy = topReserve + Math.max(0, (availH - baseDh) / 2);
                 baseCy = baseDy + (idx == 0 ? baseDh / 4 : baseDh * 3 / 4);
@@ -5157,22 +5255,29 @@ public class EmulatorActivity extends Activity {
             int cy = baseCy + Math.round(screenOffY[idx]);
             int dx = cx - dw / 2;
             int dy = cy - dh / 2;
-            dx = Math.max(-dw + dp(48), Math.min(cw - dp(48), dx));
-            dy = Math.max(-dh + dp(48), Math.min(ch - dp(48), dy));
-            return new Rect(dx, dy, dx + dw, dy + dh);
+            dx = Math.max(safeLeft - dw + dpx(48),
+                    Math.min(cw - safeRight - dpx(48), dx));
+            dy = Math.max(safeTop - dh + dpx(48),
+                    Math.min(ch - safeBottom - dpx(48), dy));
+            out.set(dx, dy, dx + dw, dy + dh);
+            return out;
         }
 
-        private Rect wholeFrameRect(int cw, int ch, int w, int h) {
+        private Rect wholeFrameRect(int cw, int ch, int w, int h, Rect out) {
             boolean land = cw > ch;
-            int reservedBottom = land ? 0 : dp(150);
-            int topReserve = land ? dp(4) : dp(52);
+            int availW = Math.max(1, cw - safeLeft - safeRight);
+            int reservedBottom = land ? safeBottom
+                    : Math.max(dpx(150), safeBottom + dpx(8));
+            int topReserve = Math.max(land ? dpx(4) : dpx(52),
+                    safeTop + dpx(4));
             int availH = Math.max(1, ch - reservedBottom - topReserve);
-            float scale = Math.min(cw / (float) w, availH / (float) h);
+            float scale = Math.min(availW / (float) w, availH / (float) h);
             int dw = Math.max(1, (int) (w * scale));
             int dh = Math.max(1, (int) (h * scale));
-            int dx = (cw - dw) / 2;
+            int dx = safeLeft + (availW - dw) / 2;
             int dy = topReserve + Math.max(0, (availH - dh) / 2);
-            return new Rect(dx, dy, dx + dw, dy + dh);
+            out.set(dx, dy, dx + dw, dy + dh);
+            return out;
         }
 
         // Filtros de pantalla (no del renderer): LCD = rejilla suave,
@@ -5216,7 +5321,7 @@ public class EmulatorActivity extends Activity {
                     prefs.edit().putBoolean(
                             gamePrefix + "gl_presentation", false).apply();
                     glView.setVisibility(View.GONE);
-                    setBackgroundColor(Color.rgb(16, 10, 6));
+                    setBackgroundColor(theme.gameBg);
                     toast("OpenGL ES 3.0 falló en este equipo: "
                             + "vuelves a presentación Canvas");
                 }
@@ -5229,19 +5334,24 @@ public class EmulatorActivity extends Activity {
             super.onDraw(canvas);
             int cw = getWidth(), ch = getHeight();
             boolean gl = glActive();
-            if (!gl) canvas.drawColor(Color.rgb(16, 10, 6));
+            if (!gl) canvas.drawColor(theme.gameBg);
             int w = frameW, h = frameH;
             paint.setFilterBitmap(filter == 1);
             paint.setAntiAlias(false);
 
             if (screenMode == 0) {
-                Rect top = panelRect(0, cw, ch, w, h);
-                Rect bottom = panelRect(1, cw, ch, w, h);
-                screenRectTop = top;
-                screenRectBottom = bottom;
-                wholeRect = new Rect(
-                        Math.min(top.left, bottom.left), Math.min(top.top, bottom.top),
-                        Math.max(top.right, bottom.right), Math.max(top.bottom, bottom.bottom));
+                // Rects reutilizados, objetos siempre distintos (nunca
+                // alias: wholeRect no puede ser el mismo objeto que top).
+                Rect top, bottom;
+                synchronized (bitmapLock) {
+                    top = panelRect(0, cw, ch, w, h, screenRectTop);
+                    bottom = panelRect(1, cw, ch, w, h, screenRectBottom);
+                    wholeRect.set(
+                            Math.min(top.left, bottom.left),
+                            Math.min(top.top, bottom.top),
+                            Math.max(top.right, bottom.right),
+                            Math.max(top.bottom, bottom.bottom));
+                }
                 int topHalf = 1 - bottomHalfIndex();
                 if (!gl) synchronized (bitmapLock) {
                     Bitmap bmp = bitmaps[frontBitmap];
@@ -5258,10 +5368,12 @@ public class EmulatorActivity extends Activity {
                 }
                 if (screenEditMode) drawEditOverlay(canvas, top, bottom, cw);
             } else {
-                Rect dst = wholeFrameRect(cw, ch, w, h);
-                wholeRect = dst;
-                screenRectTop = dst;
-                screenRectBottom = dst;
+                Rect dst;
+                synchronized (bitmapLock) {
+                    dst = wholeFrameRect(cw, ch, w, h, wholeRect);
+                    screenRectTop.set(dst);
+                    screenRectBottom.set(dst);
+                }
                 if (!gl) {
                     synchronized (bitmapLock) {
                         Bitmap bmp = bitmaps[frontBitmap];
@@ -5280,18 +5392,32 @@ public class EmulatorActivity extends Activity {
             if ((showFps || batteryHud) && !screenEditMode) {
                 String text = showFps ? hudText
                         : "🔋" + Math.max(0, batteryPct) + "%";
-                float baseSize = dp(14);
-                hudPaint.setTextSize(baseSize);
-                float tw = hudPaint.measureText(text);
-                float maxTw = Math.max(dp(80), cw - dp(40));
-                if (tw > maxTw) {
-                    hudPaint.setTextSize(baseSize * maxTw / tw);
-                    tw = hudPaint.measureText(text);
+                // Medir solo cuando cambia el texto o el ancho: el HUD
+                // se repinta con cada frame del juego.
+                if (!text.equals(hudMeasuredText) || cw != hudMeasuredCw) {
+                    float baseSize = dpx(14);
+                    hudPaint.setTextSize(baseSize);
+                    float tw = hudPaint.measureText(text);
+                    float maxTw = Math.max(dpx(80),
+                            cw - safeLeft - safeRight - dpx(40));
+                    float size = baseSize;
+                    if (tw > maxTw) {
+                        size = baseSize * maxTw / tw;
+                        hudPaint.setTextSize(size);
+                        tw = hudPaint.measureText(text);
+                    }
+                    hudMeasuredText = text;
+                    hudMeasuredCw = cw;
+                    hudMeasuredWidth = tw;
+                    hudMeasuredSize = size;
                 }
-                RectF bg = new RectF(dp(8), dp(54), dp(8) + tw + dp(16), dp(54) + dp(28));
-                canvas.drawRoundRect(bg, dp(8), dp(8), hudBg);
-                canvas.drawText(text, dp(16), dp(54) + dp(20), hudPaint);
-                hudPaint.setTextSize(baseSize);
+                hudPaint.setTextSize(hudMeasuredSize);
+                int hudX = safeLeft + dpx(8);
+                int hudY = safeTop + dpx(54);
+                hudRect.set(hudX, hudY, hudX + hudMeasuredWidth + dpx(16),
+                        hudY + dpx(28));
+                canvas.drawRoundRect(hudRect, dpx(8), dpx(8), hudBg);
+                canvas.drawText(text, hudX + dpx(8), hudY + dpx(20), hudPaint);
             }
         }
 
@@ -5300,15 +5426,15 @@ public class EmulatorActivity extends Activity {
                 Rect r = idx == 0 ? top : bottom;
                 boolean sel = idx == editScreen;
                 borderPaint.setStrokeWidth(dp(sel ? 3 : 1));
-                borderPaint.setColor(sel ? Color.rgb(255, 150, 40)
-                        : Color.argb(140, 255, 150, 40));
+                borderPaint.setColor(sel ? theme.accent
+                        : theme.accentArgb(140));
                 canvas.drawRect(r, borderPaint);
                 String label = (idx == 0 ? "Superior " : "Inferior ")
                         + Math.round(screenScale[idx] * 100) + "%";
                 float lw = hudPaint.measureText(label);
-                RectF lb = new RectF(r.left, r.top, r.left + lw + dp(16),
+                hudRect.set(r.left, r.top, r.left + lw + dp(16),
                         r.top + dp(28));
-                canvas.drawRoundRect(lb, dp(8), dp(8), hudBg);
+                canvas.drawRoundRect(hudRect, dp(8), dp(8), hudBg);
                 canvas.drawText(label, r.left + dp(8), r.top + dp(20), hudPaint);
             }
             String hint = "Arrastra · pellizca · toca la otra · ⚙ terminar";
@@ -5319,10 +5445,11 @@ public class EmulatorActivity extends Activity {
                 hudPaint.setTextSize(dp(14) * maxHw / hw);
                 hw = hudPaint.measureText(hint);
             }
-            float hx = Math.max(dp(8), (cw - hw) / 2);
-            RectF hb = new RectF(hx - dp(8), dp(54), hx + hw + dp(8), dp(54) + dp(28));
-            canvas.drawRoundRect(hb, dp(8), dp(8), hudBg);
-            canvas.drawText(hint, hx, dp(54) + dp(20), hudPaint);
+            float hx = Math.max(safeLeft + dp(8), (cw - hw) / 2);
+            int hintY = safeTop + dp(54);
+            hudRect.set(hx - dp(8), hintY, hx + hw + dp(8), hintY + dp(28));
+            canvas.drawRoundRect(hudRect, dp(8), dp(8), hudBg);
+            canvas.drawText(hint, hx, hintY + dp(20), hudPaint);
             hudPaint.setTextSize(dp(14));
         }
 
@@ -5330,14 +5457,17 @@ public class EmulatorActivity extends Activity {
         private float[] stylusViewPos() {
             if (screenMode == 0) {
                 Rect r = screenRectBottom;
-                return new float[]{r.left + stylusFx * r.width(),
-                        r.top + stylusFy * r.height()};
+                stylusPos[0] = r.left + stylusFx * r.width();
+                stylusPos[1] = r.top + stylusFy * r.height();
+                return stylusPos;
             }
             int[] c = touchFrameCoords(stylusFx, stylusFy);
             float fx = (c[0] + 32767) / 65534f;
             float fy = (c[1] + 32767) / 65534f;
             Rect r = wholeRect;
-            return new float[]{r.left + fx * r.width(), r.top + fy * r.height()};
+            stylusPos[0] = r.left + fx * r.width();
+            stylusPos[1] = r.top + fy * r.height();
+            return stylusPos;
         }
 
         private void drawStylusCursor(Canvas canvas) {
@@ -5345,7 +5475,7 @@ public class EmulatorActivity extends Activity {
             float[] pos = stylusViewPos();
             Paint p = cursorPaint;
             p.setColor(effectiveBtn[TOUCHBTN]
-                    ? Color.rgb(255, 150, 40) : Color.argb(200, 255, 255, 255));
+                    ? theme.accent : Color.argb(200, 255, 255, 255));
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(dp(2));
             canvas.drawCircle(pos[0], pos[1], dp(10), p);
@@ -5375,25 +5505,27 @@ public class EmulatorActivity extends Activity {
                 srcW = w * 0.30f;
                 srcH = h * 0.30f;
             }
-            Rect src = new Rect(
-                    clampInt(Math.round(srcCx - srcW / 2), 0, w - 1),
+            Rect src = loupeSrc;
+            src.set(clampInt(Math.round(srcCx - srcW / 2), 0, w - 1),
                     clampInt(Math.round(srcCy - srcH / 2), 0, h - 1),
                     clampInt(Math.round(srcCx + srcW / 2), 1, w),
                     clampInt(Math.round(srcCy + srcH / 2), 1, h));
             int loupeW = dp(190);
             int loupeH = Math.max(1, loupeW * src.height() / Math.max(1, src.width()));
-            int lx = clampInt(Math.round(fingerX) - loupeW / 2, dp(4),
-                    Math.max(dp(4), cw - loupeW - dp(4)));
+            int lx = clampInt(Math.round(fingerX) - loupeW / 2,
+                    safeLeft + dp(4),
+                    Math.max(safeLeft + dp(4), cw - safeRight - loupeW - dp(4)));
             int ly = Math.round(fingerY) - loupeH - dp(56);
-            if (ly < dp(56)) ly = Math.round(fingerY) + dp(56);
-            ly = clampInt(ly, dp(4), Math.max(dp(4), ch - loupeH - dp(4)));
-            Rect loupeDst = new Rect(lx, ly, lx + loupeW, ly + loupeH);
+            if (ly < safeTop + dp(56)) ly = Math.round(fingerY) + dp(56);
+            ly = clampInt(ly, safeTop + dp(4),
+                    Math.max(safeTop + dp(4), ch - safeBottom - loupeH - dp(4)));
+            loupeDst.set(lx, ly, lx + loupeW, ly + loupeH);
             loupePaint.setFilterBitmap(false);
             synchronized (bitmapLock) {
                 canvas.drawBitmap(bitmaps[frontBitmap], src, loupeDst, loupePaint);
             }
             borderPaint.setStrokeWidth(dp(2));
-            borderPaint.setColor(Color.rgb(255, 150, 40));
+            borderPaint.setColor(theme.accent);
             canvas.drawRect(loupeDst, borderPaint);
             // Cruz en el centro de la lupa = punto exacto del stylus.
             float cx = loupeDst.exactCenterX(), cy = loupeDst.exactCenterY();
