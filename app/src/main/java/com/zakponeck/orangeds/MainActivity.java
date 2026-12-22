@@ -55,7 +55,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.0: biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -101,7 +101,11 @@ public class MainActivity extends Activity {
     // Portadas cacheadas: refrescar/buscar ya no redecodifica cada imagen
     // ni relee el banner de cada ROM en el hilo de la interfaz.
     private final android.util.LruCache<String, Bitmap> coverCache =
-            new android.util.LruCache<>(24);
+            new android.util.LruCache<String, Bitmap>(12 * 1024) {
+                @Override protected int sizeOf(String key, Bitmap value) {
+                    return Math.max(1, value.getByteCount() / 1024);
+                }
+            };
     private final ExecutorService coverExecutor = Executors.newFixedThreadPool(2);
     private final java.util.Set<String> coverPending =
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
@@ -147,7 +151,7 @@ public class MainActivity extends Activity {
         });
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS  v2.0");
+        title.setText("🍊 Orange DS  v2.1");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -155,7 +159,8 @@ public class MainActivity extends Activity {
 
         countLabel = new TextView(this);
         countLabel.setTextColor(Color.rgb(220, 205, 190));
-        countLabel.setTextSize(13);
+        countLabel.setTextSize(14);
+        countLabel.setLineSpacing(0, 1.15f);
         countLabel.setPadding(0, dp(2), 0, dp(10));
         root.addView(countLabel);
 
@@ -164,7 +169,8 @@ public class MainActivity extends Activity {
         search.setTextColor(Color.WHITE);
         search.setHintTextColor(Color.rgb(170, 155, 140));
         search.setSingleLine(true);
-        search.setMinHeight(dp(48));
+        search.setMinHeight(dp(52));
+        search.setTextSize(16);
         search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         search.setPadding(dp(14), dp(10), dp(14), dp(10));
         GradientDrawable searchBg = new GradientDrawable();
@@ -269,7 +275,8 @@ public class MainActivity extends Activity {
                 + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0) · RAR con junrar (UnRAR) · "
                 + "7z con Apache Commons Compress (Apache-2.0). Sin juegos ni archivos Nintendo incluidos.");
         credit.setTextColor(Color.rgb(170, 160, 150));
-        credit.setTextSize(11);
+        credit.setTextSize(12);
+        credit.setLineSpacing(0, 1.2f);
         credit.setGravity(Gravity.CENTER);
         root.addView(credit);
 
@@ -291,6 +298,14 @@ public class MainActivity extends Activity {
         if (grid != null) refresh(false);
     }
 
+    @Override public void onBackPressed() {
+        if (!query.isEmpty() && clearSearchButton != null) {
+            clearSearchButton.performClick();
+            return;
+        }
+        super.onBackPressed();
+    }
+
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
@@ -299,7 +314,11 @@ public class MainActivity extends Activity {
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
         b.setTextSize(15);
-        b.setMinHeight(dp(48));
+        b.setLineSpacing(0, 1.12f);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        b.setMinWidth(dp(48));
+        b.setMinHeight(dp(52));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.rgb(74, 44, 18));
         bg.setCornerRadius(dp(12));
@@ -461,13 +480,19 @@ public class MainActivity extends Activity {
             LinearLayout emptyBox = new LinearLayout(this);
             emptyBox.setOrientation(LinearLayout.VERTICAL);
             emptyBox.setGravity(Gravity.CENTER_HORIZONTAL);
-            emptyBox.setPadding(dp(8), dp(24), dp(8), dp(24));
+            emptyBox.setPadding(dp(18), dp(28), dp(18), dp(28));
+            GradientDrawable emptyBg = new GradientDrawable();
+            emptyBg.setColor(Color.rgb(43, 30, 20));
+            emptyBg.setCornerRadius(dp(16));
+            emptyBg.setStroke(dp(1), Color.argb(140, 255, 150, 40));
+            emptyBox.setBackground(emptyBg);
             TextView empty = new TextView(this);
             empty.setText(files.length == 0
                     ? "Todavía no hay ROMs en tu biblioteca.\nAgrega un .nds/.dsi/.ids, o un .zip/.rar/.7z que los contenga."
                     : "Ningún juego coincide con «" + query + "».\nPrueba con menos palabras o borra la búsqueda.");
             empty.setTextColor(Color.rgb(220, 205, 190));
-            empty.setTextSize(15);
+            empty.setTextSize(16);
+            empty.setLineSpacing(0, 1.2f);
             empty.setGravity(Gravity.CENTER);
             emptyBox.addView(empty);
             final boolean noFiles = files.length == 0;
@@ -558,6 +583,8 @@ public class MainActivity extends Activity {
         name.setTextSize(14);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         name.setMaxLines(2);
+        name.setMinHeight(dp(42));
+        name.setLineSpacing(0, 1.12f);
         name.setPadding(0, dp(6), 0, 0);
         card.addView(name);
 
@@ -566,8 +593,9 @@ public class MainActivity extends Activity {
         long playtime = playtimeOf(rom.getName());
         info.setText(formatSize(rom.length())
                 + " · ⏱ " + formatPlaytime(playtime));
-        info.setTextColor(Color.rgb(190, 175, 160));
-        info.setTextSize(11);
+        info.setTextColor(Color.rgb(205, 190, 175));
+        info.setTextSize(12);
+        info.setLineSpacing(0, 1.12f);
         card.addView(info);
 
         TextView info2 = new TextView(this);
@@ -575,8 +603,9 @@ public class MainActivity extends Activity {
         info2.setText("Estados " + stateCountOf(rom) + "/10 · "
                 + (sav.exists() ? ".sav ✓" : "sin .sav")
                 + (played > 0 ? " · último: " + formatLastPlayed(played) : " · nuevo"));
-        info2.setTextColor(Color.rgb(170, 155, 140));
-        info2.setTextSize(11);
+        info2.setTextColor(Color.rgb(190, 175, 160));
+        info2.setTextSize(12);
+        info2.setLineSpacing(0, 1.12f);
         card.addView(info2);
 
         card.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' ')
@@ -807,8 +836,9 @@ public class MainActivity extends Activity {
         note.setText("El modo DSi usa los archivos que importes en «Sistema / DSi»"
                 + " (dsi_bios7.bin, dsi_bios9.bin, dsi_firmware.bin, dsi_nand.bin"
                 + " y, si la activas, dsi_sd_card.bin).");
-        note.setTextColor(Color.rgb(170, 155, 140));
-        note.setTextSize(11);
+        note.setTextColor(Color.rgb(200, 180, 160));
+        note.setTextSize(13);
+        note.setLineSpacing(0, 1.2f);
         note.setPadding(dp(2), dp(4), dp(2), dp(4));
         box.addView(note);
 
@@ -843,7 +873,7 @@ public class MainActivity extends Activity {
         TextView label = new TextView(this);
         label.setText(text);
         label.setTextColor(Color.rgb(255, 150, 40));
-        label.setTextSize(13);
+        label.setTextSize(14);
         label.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         label.setPadding(dp(2), dp(12), dp(2), dp(2));
         box.addView(label);
@@ -961,8 +991,7 @@ public class MainActivity extends Activity {
         String[] items = new String[cheats.size() + 1];
         for (int i = 0; i < cheats.size(); i++) {
             String[] c = cheats.get(i);
-            String code = c[2].length() > 35 ? c[2].substring(0, 35) + "…" : c[2];
-            items[i] = ("1".equals(c[0]) ? "☑ " : "☐ ") + c[1] + "\n" + code;
+            items[i] = ("1".equals(c[0]) ? "☑ " : "☐ ") + c[1] + "\n" + c[2];
         }
         items[cheats.size()] = "➕ Agregar truco";
         new AlertDialog.Builder(this)

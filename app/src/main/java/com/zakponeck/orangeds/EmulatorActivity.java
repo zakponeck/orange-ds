@@ -67,7 +67,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.0: runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -260,7 +260,7 @@ public class EmulatorActivity extends Activity {
         File rom = new File(romPath);
         File saves = new File(getFilesDir(), "saves");
         saves.mkdirs();
-        saveFile = new File(saves, rom.getName().replaceAll("(?i)\\.nds$", "") + ".sav");
+        saveFile = new File(saves, rom.getName().replaceAll("(?i)\\.(nds|dsi|ids)$", "") + ".sav");
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(16, 10, 6));
@@ -275,19 +275,19 @@ public class EmulatorActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setPadding(dp(8), dp(6), dp(8), 0);
         top.setMotionEventSplittingEnabled(true);
-        Button btnL = btn("L", L, 64, 42); btnL.setTag("L"); clusters.put("L", btnL); top.addView(btnL);
+        Button btnL = btn("L", L, 64, 48); btnL.setTag("L"); clusters.put("L", btnL); top.addView(btnL);
         View spacer = new View(this);
         top.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
-        Button micBtn = btn("🎤", MIC, 44, 42); micBtn.setTag("mic"); clusters.put("mic", micBtn);
+        Button micBtn = btn("🎤", MIC, 48, 48); micBtn.setTag("mic"); clusters.put("mic", micBtn);
         micBtn.setContentDescription("Ruido de micrófono (soplido)");
         top.addView(micBtn);
-        Button swapBtn = btn("⇄", SWAP, 44, 42); swapBtn.setTag("swap"); clusters.put("swap", swapBtn);
+        Button swapBtn = btn("⇄", SWAP, 48, 48); swapBtn.setTag("swap"); clusters.put("swap", swapBtn);
         swapBtn.setContentDescription("Intercambiar pantallas");
         top.addView(swapBtn);
-        Button lidBtn = btn("▭", LID, 44, 42); lidBtn.setTag("lid"); clusters.put("lid", lidBtn);
+        Button lidBtn = btn("▭", LID, 48, 48); lidBtn.setTag("lid"); clusters.put("lid", lidBtn);
         lidBtn.setContentDescription("Cerrar tapa (mantener)");
         top.addView(lidBtn);
-        Button macroBtn = plainBtn("M▶", 44, 42);
+        Button macroBtn = plainBtn("M▶", 48, 48);
         macroBtn.setTag("macro"); clusters.put("macro", macroBtn);
         macroBtn.setContentDescription("Ejecutar macro");
         macroBtn.setOnClickListener(v -> {
@@ -295,7 +295,7 @@ public class EmulatorActivity extends Activity {
             else runMacro();
         });
         top.addView(macroBtn);
-        Button menu = plainBtn("⚙", 52, 42);
+        Button menu = plainBtn("⚙", 56, 48);
         menu.setContentDescription("Abrir ajustes del juego");
         menu.setTag("menu"); clusters.put("menu", menu);
         menu.setOnClickListener(v -> {
@@ -304,7 +304,7 @@ public class EmulatorActivity extends Activity {
         top.addView(menu);
         View spacer2 = new View(this);
         top.addView(spacer2, new LinearLayout.LayoutParams(0, 1, 1));
-        Button btnR = btn("R", R, 64, 42); btnR.setTag("R"); clusters.put("R", btnR); top.addView(btnR);
+        Button btnR = btn("R", R, 64, 48); btnR.setTag("R"); clusters.put("R", btnR); top.addView(btnR);
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         topLp.gravity = Gravity.TOP;
@@ -325,10 +325,10 @@ public class EmulatorActivity extends Activity {
         center.setOrientation(LinearLayout.VERTICAL);
         center.setGravity(Gravity.CENTER);
         center.setMotionEventSplittingEnabled(true);
-        center.addView(btn("SELECT", SELECT, 76, 36));
+        center.addView(btn("SELECT", SELECT, 84, 48));
         View gap = new View(this);
-        center.addView(gap, new LinearLayout.LayoutParams(1, dp(10)));
-        center.addView(btn("START", START, 76, 36));
+        center.addView(gap, new LinearLayout.LayoutParams(1, dp(6)));
+        center.addView(btn("START", START, 84, 48));
         tagCluster(center, "center"); clusters.put("center", center);
         controls.addView(center, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -362,6 +362,22 @@ public class EmulatorActivity extends Activity {
         hideSystemBars();
         root.post(this::applyControlLayout);
         startEmu();
+    }
+
+    @Override public void onBackPressed() {
+        if (editMode || screenEditMode) {
+            finishEdit();
+            return;
+        }
+        if (macroRecording) {
+            stopMacroRecord();
+            return;
+        }
+        if (!settingsOpen && running) {
+            showSettings();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private void loadPrefs() {
@@ -577,7 +593,9 @@ public class EmulatorActivity extends Activity {
         b.setContentDescription(label);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(label.length() > 2 ? 12 : 15);
+        b.setTextSize(label.length() > 2 ? 13 : 16);
+        b.setLineSpacing(0, 1f);
+        b.setGravity(Gravity.CENTER);
         b.setBackground(buttonBg());
         b.setMinWidth(0);
         b.setMinHeight(0);
@@ -1230,7 +1248,7 @@ public class EmulatorActivity extends Activity {
 
     private File stateFile(String suffix) {
         File dir = new File(getFilesDir(), "states"); dir.mkdirs();
-        return new File(dir, romName.replaceAll("(?i)\\.nds$", "") + suffix);
+        return new File(dir, romName.replaceAll("(?i)\\.(nds|dsi|ids)$", "") + suffix);
     }
 
     private static final byte[] AUTO_MAGIC = {'O', 'R', 'A', 'N', 'G', 'E', 'D', 'S', '1'};
@@ -1631,7 +1649,7 @@ public class EmulatorActivity extends Activity {
     }
 
     private String stampName(String ext) {
-        String base = romName.replaceAll("(?i)\\.nds$", "");
+        String base = romName.replaceAll("(?i)\\.(nds|dsi|ids)$", "");
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
                 .format(new Date());
         return "OrangeDS-" + base + "-" + stamp + ext;
@@ -1844,7 +1862,7 @@ public class EmulatorActivity extends Activity {
             try {
                 Bitmap copy = cropFrontBitmap();
                 File dir = new File(getFilesDir(), "covers"); dir.mkdirs();
-                File out = new File(dir, romName.replaceAll("(?i)\\.nds$", "") + ".png");
+                File out = new File(dir, romName.replaceAll("(?i)\\.(nds|dsi|ids)$", "") + ".png");
                 File tmp = new File(out.getAbsolutePath() + ".tmp");
                 try (FileOutputStream os = new FileOutputStream(tmp)) {
                     if (!copy.compress(Bitmap.CompressFormat.PNG, 100, os))
@@ -2059,7 +2077,7 @@ public class EmulatorActivity extends Activity {
         while (running) {
             if (paused) {
                 if (audioGateWasOpen) { flushAudioQueue(); audioGateWasOpen = false; }
-                try { Thread.sleep(40); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(120); } catch (InterruptedException ignored) {}
                 next = System.nanoTime();
                 fpsStart = next;
                 coreFrames = 0;
@@ -2188,7 +2206,8 @@ public class EmulatorActivity extends Activity {
                 displayedFrames = 0;
                 fpsStart = now;
                 if (++hudTicks % 10 == 0) updateBattery();
-                gameView.postInvalidate();
+                if (showFps || batteryHud || gifRecording)
+                    gameView.postInvalidate();
             }
 
             next += Math.round(targetNs / speedFactor);
@@ -2359,7 +2378,7 @@ public class EmulatorActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(text);
         t.setTextColor(Color.rgb(255, 150, 40));
-        t.setTextSize(13);
+        t.setTextSize(14);
         t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         t.setPadding(dp(4), dp(14), dp(4), dp(4));
         return t;
@@ -2371,7 +2390,8 @@ public class EmulatorActivity extends Activity {
         b.setTextSize(15);
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
-        b.setMinHeight(dp(48));
+        b.setLineSpacing(0, 1.12f);
+        b.setMinHeight(dp(52));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.rgb(52, 36, 22));
         bg.setCornerRadius(dp(10));
@@ -2459,7 +2479,8 @@ public class EmulatorActivity extends Activity {
         rendererNote.setText("Renderer software 1x (256x192 por pantalla). "
                 + "Sin OpenGL ni resolución interna: el filtro es de pantalla.");
         rendererNote.setTextColor(Color.rgb(200, 180, 160));
-        rendererNote.setTextSize(12);
+        rendererNote.setTextSize(13);
+        rendererNote.setLineSpacing(0, 1.2f);
         rendererNote.setPadding(dp(4), dp(6), dp(4), dp(2));
         box.addView(rendererNote);
 
@@ -2857,7 +2878,10 @@ public class EmulatorActivity extends Activity {
             LinearLayout rowView = new LinearLayout(this);
             rowView.setOrientation(LinearLayout.HORIZONTAL);
             rowView.setGravity(Gravity.CENTER_VERTICAL);
-            rowView.setPadding(dp(8), dp(6), dp(8), dp(6));
+            rowView.setPadding(dp(8), dp(8), dp(8), dp(8));
+            rowView.setMinimumHeight(dp(64));
+            rowView.setContentDescription((saving ? "Guardar en estado " : "Cargar estado ")
+                    + slot + (f.exists() ? ", ocupado" : ", vacío"));
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(Color.rgb(52, 36, 22));
             bg.setCornerRadius(dp(10));
@@ -2872,6 +2896,8 @@ public class EmulatorActivity extends Activity {
             ImageView thumb = new ImageView(this);
             thumb.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(48)));
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumb.setBackgroundColor(Color.rgb(58, 36, 18));
+            thumb.setContentDescription("Miniatura del estado " + slot);
             File thumbFile = stateFile(".state" + slot + ".png");
             if (f.exists() && thumbFile.exists()) {
                 Bitmap bmp = BitmapFactory.decodeFile(thumbFile.getAbsolutePath());
@@ -2882,6 +2908,7 @@ public class EmulatorActivity extends Activity {
             TextView label = new TextView(this);
             label.setTextColor(Color.WHITE);
             label.setTextSize(15);
+            label.setLineSpacing(0, 1.15f);
             label.setPadding(dp(12), 0, 0, 0);
             label.setText("Estado " + slot + (f.exists()
                     ? "\n" + fmt.format(new Date(f.lastModified()))
@@ -2934,7 +2961,11 @@ public class EmulatorActivity extends Activity {
                 + "0|Otro truco|02000004 00000001");
         edit.setMinLines(6);
         edit.setGravity(Gravity.TOP | Gravity.START);
-        edit.setTextSize(13);
+        edit.setTextSize(14);
+        edit.setLineSpacing(0, 1.15f);
+        edit.setTextColor(Color.WHITE);
+        edit.setHintTextColor(Color.rgb(190, 175, 160));
+        edit.setPadding(dp(14), dp(12), dp(14), dp(12));
         new AlertDialog.Builder(this)
                 .setTitle("🃏 Trucos Action Replay")
                 .setMessage("Una línea por truco: activo|nombre|código\n"
@@ -2961,7 +2992,11 @@ public class EmulatorActivity extends Activity {
         edit.setHint("A:100;UP+A:200;WAIT:500;B:100");
         edit.setMinLines(3);
         edit.setGravity(Gravity.TOP | Gravity.START);
-        edit.setTextSize(13);
+        edit.setTextSize(14);
+        edit.setLineSpacing(0, 1.15f);
+        edit.setTextColor(Color.WHITE);
+        edit.setHintTextColor(Color.rgb(190, 175, 160));
+        edit.setPadding(dp(14), dp(12), dp(14), dp(12));
         new AlertDialog.Builder(this)
                 .setTitle("✏ Macro")
                 .setMessage("Pasos separados por ; con formato BOTONES:ms\n"
@@ -2986,7 +3021,8 @@ public class EmulatorActivity extends Activity {
                 + "Analógico izquierdo = cruceta, derecho = stylus "
                 + "(con R3/touch para tocar), gatillos = mic/swap.");
         note.setTextColor(Color.rgb(200, 180, 160));
-        note.setTextSize(12);
+        note.setTextSize(13);
+        note.setLineSpacing(0, 1.2f);
         box.addView(note);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("🎮 Remapear mando")
@@ -3123,6 +3159,7 @@ public class EmulatorActivity extends Activity {
         private final Paint overlayPaint = new Paint();
         private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint vignettePaint = new Paint();
+        private final Paint loupePaint = new Paint();
         private int vignetteW = -1, vignetteH = -1, vignetteX = -1, vignetteY = -1;
         private final Rect srcTop = new Rect(), srcBottom = new Rect();
         private int touchPointer = -1;
@@ -3135,7 +3172,7 @@ public class EmulatorActivity extends Activity {
             setContentDescription("Pantallas del juego; la inferior es táctil (stylus)");
             setBackgroundColor(Color.rgb(16, 10, 6));
             hudPaint.setColor(Color.rgb(140, 255, 140));
-            hudPaint.setTextSize(dp(13));
+            hudPaint.setTextSize(dp(14));
             hudPaint.setFakeBoldText(true);
             hudBg.setColor(Color.argb(170, 0, 0, 0));
             borderPaint.setStyle(Paint.Style.STROKE);
@@ -3257,7 +3294,7 @@ public class EmulatorActivity extends Activity {
             if ((showFps || batteryHud) && !screenEditMode) {
                 String text = showFps ? hudText
                         : "🔋" + Math.max(0, batteryPct) + "%";
-                float baseSize = dp(13);
+                float baseSize = dp(14);
                 hudPaint.setTextSize(baseSize);
                 float tw = hudPaint.measureText(text);
                 float maxTw = Math.max(dp(80), cw - dp(40));
@@ -3289,18 +3326,18 @@ public class EmulatorActivity extends Activity {
                 canvas.drawText(label, r.left + dp(8), r.top + dp(20), hudPaint);
             }
             String hint = "Arrastra · pellizca · toca la otra · ⚙ terminar";
-            hudPaint.setTextSize(dp(13));
+            hudPaint.setTextSize(dp(14));
             float hw = hudPaint.measureText(hint);
             float maxHw = Math.max(dp(80), cw - dp(32));
             if (hw > maxHw) {
-                hudPaint.setTextSize(dp(13) * maxHw / hw);
+                hudPaint.setTextSize(dp(14) * maxHw / hw);
                 hw = hudPaint.measureText(hint);
             }
             float hx = Math.max(dp(8), (cw - hw) / 2);
             RectF hb = new RectF(hx - dp(8), dp(54), hx + hw + dp(8), dp(54) + dp(28));
             canvas.drawRoundRect(hb, dp(8), dp(8), hudBg);
             canvas.drawText(hint, hx, dp(54) + dp(20), hudPaint);
-            hudPaint.setTextSize(dp(13));
+            hudPaint.setTextSize(dp(14));
         }
 
         // Posición en pantalla del stylus virtual (mando) para la cruceta.
@@ -3365,7 +3402,6 @@ public class EmulatorActivity extends Activity {
             if (ly < dp(56)) ly = Math.round(fingerY) + dp(56);
             ly = clampInt(ly, dp(4), Math.max(dp(4), ch - loupeH - dp(4)));
             Rect loupeDst = new Rect(lx, ly, lx + loupeW, ly + loupeH);
-            Paint loupePaint = new Paint();
             loupePaint.setFilterBitmap(false);
             synchronized (bitmapLock) {
                 canvas.drawBitmap(bitmaps[frontBitmap], src, loupeDst, loupePaint);

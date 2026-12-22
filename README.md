@@ -1,8 +1,13 @@
 # Orange DS
 
 Emulador de Nintendo DS/DSi para el realme C75 de Brandon, estilo Orange GBA.
-La **v2.0** agrega el paquete amplio viable sobre v1.7, con la misma firma e
-instalación encima conservando partidas, estados y preferencias.
+La **v2.1** pule la v2.0 con la misma firma e instalación encima,
+conservando partidas, estados y preferencias: tema Orange propio en
+biblioteca/ajustes/diálogos, botones de menú de 52 dp y de diálogo de
+48 dp, textos completos y legibles, Atrás seguro en biblioteca y juego,
+controles superiores/SELECT/START de 48 dp, estados accesibles,
+caché de portadas acotada por memoria y menos despertares en pausa.
+También corrige el nombre base de `.sav`/estados para ROM `.dsi`/`.ids`.
 
 ## Qué trae v2.0
 
