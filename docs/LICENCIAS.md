@@ -28,3 +28,20 @@
   completa en el APK como `assets/LICENSE-junrar.txt`.
 - **slf4j-api 2.0.17** (`app/libs/slf4j-api-2.0.17.jar`, dependencia de
   junrar): **MIT**. Licencia en el APK como `assets/LICENSE-slf4j.txt`.
+
+- **Apache Commons Compress 1.26.1** (`app/libs/commons-compress-1.26.1.jar`,
+  de https://commons.apache.org/proper/commons-compress/): extracción `.7z`,
+  bajo **Apache License 2.0**. Licencia y aviso completos en el APK como
+  `assets/LICENSE-commons-compress.txt` y `assets/NOTICE-commons-compress.txt`.
+- **XZ for Java 1.10** (`app/libs/xz-1.10.jar`, de
+  https://tukaani.org/xz/java.html): LZMA/LZMA2 para `.7z`, bajo
+  **Zero-Clause BSD (0BSD)** según el manifiesto del JAR. Texto en el APK
+  como `assets/LICENSE-xz-java.txt`.
+- Ajuste Android adicional en nuestra copia del núcleo:
+  `core/jni/Android.mk` activa `HAVE_WIFI=1` para el multijugador local UDP
+  de melonDS. No incluye Nintendo WFC ni archivos de Nintendo.
+
+- **Apache Commons IO 2.16.1** (`app/libs/commons-io-2.16.1.jar`, de
+  https://commons.apache.org/proper/commons-io/): dependencia de Commons
+  Compress para `.7z`, bajo **Apache License 2.0**. Licencia y aviso en el
+  APK como `assets/LICENSE-commons-io.txt` y `assets/NOTICE-commons-io.txt`.

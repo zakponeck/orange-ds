@@ -19,9 +19,12 @@ fi
 # Ajustes de compilación Android en nuestra copia (documentados en docs/LICENCIAS.md):
 # - jni/Android.mk: ROOT_DIR absoluto para que ndk-build resuelva las fuentes.
 # - src/dolphin/CommonFuncs.cpp: bionic usa la variante GNU de strerror_r.
+# - jni/Android.mk: HAVE_WIFI=1 para multijugador local UDP de melonDS.
 python3 - <<'PY'
 p = 'core/jni/Android.mk'; s = open(p).read()
 s = s.replace('ROOT_DIR     := $(LOCAL_PATH)/..', 'ROOT_DIR     := $(abspath $(LOCAL_PATH)/..)')
+if 'HAVE_WIFI' not in s:
+    s = s.replace('HAVE_THREADS := 1', 'HAVE_THREADS := 1\nHAVE_WIFI := 1')
 open(p, 'w').write(s)
 p = 'core/src/dolphin/CommonFuncs.cpp'; s = open(p).read()
 if '__ANDROID__' not in s:
@@ -57,10 +60,11 @@ PLATFORM="$ANDROID_HOME/platforms/android-35/android.jar"
 # 3) Java -> dex
 mkdir -p "$WORK/classes"
 find app/src/main/java "$WORK/gen" -name '*.java' > "$WORK/sources.txt"
-# junrar (RAR4/RAR5, licencia UnRAR) + slf4j-api (MIT), en app/libs/
-LIBS="$ROOT/app/libs/junrar-8.1.2.jar:$ROOT/app/libs/slf4j-api-2.0.17.jar"
+# junrar (RAR4/RAR5, UnRAR) + slf4j-api (MIT) + Commons Compress (Apache-2.0)
+# XZ for Java (0BSD) y Commons IO (Apache-2.0) para .7z, en app/libs/
+LIBS="$ROOT/app/libs/junrar-8.1.2.jar:$ROOT/app/libs/slf4j-api-2.0.17.jar:$ROOT/app/libs/commons-compress-1.26.1.jar:$ROOT/app/libs/xz-1.10.jar:$ROOT/app/libs/commons-io-2.16.1.jar"
 javac -encoding UTF-8 -g:none -source 17 -target 17 -cp "$PLATFORM:$LIBS" -d "$WORK/classes" @"$WORK/sources.txt"
-"$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class') "$ROOT/app/libs/junrar-8.1.2.jar" "$ROOT/app/libs/slf4j-api-2.0.17.jar"
+"$BT/d8" --lib "$PLATFORM" --min-api 26 --output "$WORK" $(find "$WORK/classes" -name '*.class') "$ROOT/app/libs/junrar-8.1.2.jar" "$ROOT/app/libs/slf4j-api-2.0.17.jar" "$ROOT/app/libs/commons-compress-1.26.1.jar" "$ROOT/app/libs/xz-1.10.jar" "$ROOT/app/libs/commons-io-2.16.1.jar"
 
 # 4) Empaquetar, alinear y firmar
 cp "$WORK/unsigned.apk" "$WORK/orange.apk"

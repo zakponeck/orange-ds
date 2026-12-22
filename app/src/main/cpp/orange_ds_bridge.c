@@ -1,5 +1,10 @@
 // Orange DS — puente libretro propio hacia el núcleo melonDS (GPL-3.0).
 // El núcleo se carga con dlopen desde libmelonds.so incluido en el APK.
+// v2.0: framebuffer dinámico (híbrido 772x384 y más), opciones con
+// variable-update, username/language en español, analógico derecho,
+// botones 12 mic / 13 swap / 14 lid / 15 touch, trucos seguros y
+// loadGameSpecial (DS + GBA en slot 2). Renderer software 1x: no hay
+// OpenGL ni resolución interna en esta ruta.
 #include <jni.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -8,7 +13,10 @@
 #include <stdbool.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <ctype.h>
 #include <android/bitmap.h>
+#include <android/log.h>
 
 struct retro_game_info { const char* path; const void* data; size_t size; const char* meta; };
 struct retro_system_info { const char* library_name; const char* library_version; const char* valid_extensions; bool need_fullpath; bool block_extract; };
@@ -16,6 +24,7 @@ struct retro_game_geometry { unsigned base_width, base_height, max_width, max_he
 struct retro_system_timing { double fps; double sample_rate; };
 struct retro_system_av_info { struct retro_game_geometry geometry; struct retro_system_timing timing; };
 struct retro_variable { const char* key; const char* value; };
+struct retro_log_callback { void (*log)(unsigned level, const char* fmt, ...); };
 
 #define RETRO_ENVIRONMENT_GET_CAN_DUPE 3
 #define RETRO_ENVIRONMENT_SET_MESSAGE 6
@@ -25,18 +34,27 @@ struct retro_variable { const char* key; const char* value; };
 #define RETRO_ENVIRONMENT_GET_VARIABLE 15
 #define RETRO_ENVIRONMENT_SET_VARIABLES 16
 #define RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE 17
+#define RETRO_ENVIRONMENT_GET_LOG_INTERFACE 27
 #define RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY 30
 #define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY 31
 #define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO 32
+#define RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO 34
+#define RETRO_ENVIRONMENT_SET_CONTROLLER_INFO 35
 #define RETRO_ENVIRONMENT_SET_GEOMETRY 37
+#define RETRO_ENVIRONMENT_GET_USERNAME 38
 #define RETRO_ENVIRONMENT_GET_LANGUAGE 39
 #define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION 53
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS 54
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL 55
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY 56
+#define RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION 59
+#define RETRO_ENVIRONMENT_SET_MESSAGE_EXT 60
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2 68
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL 69
+#define RETRO_ENVIRONMENT_GET_INPUT_BITMASKS (51 | 0x10000)
 #define RETRO_MEMORY_SAVE_RAM 0
+#define RETRO_LANGUAGE_SPANISH 3
+#define SLOT_1_2_BOOT 1
 
 typedef bool (*retro_environment_t)(unsigned, void*);
 typedef void (*retro_video_refresh_t)(const void*, unsigned, unsigned, size_t);
@@ -60,27 +78,44 @@ static struct {
     void (*reset)(void);
     void (*run)(void);
     bool (*load_game)(const struct retro_game_info*);
+    bool (*load_game_special)(unsigned, const struct retro_game_info*, size_t);
     void (*unload_game)(void);
     void* (*get_memory_data)(unsigned);
     size_t (*get_memory_size)(unsigned);
     size_t (*serialize_size)(void);
     bool (*serialize)(void*, size_t);
     bool (*unserialize)(const void*, size_t);
+    void (*cheat_reset)(void);
+    void (*cheat_set)(unsigned, bool, const char*);
 } R;
 
-#define MAX_W 256
-#define MAX_H 384
-static uint32_t framebuf[MAX_W * MAX_H];
-static unsigned frame_w = MAX_W, frame_h = MAX_H;
+// Framebuffer dinámico: mínimo 772x416 (híbrido ratio 2 = 772x384, con
+// margen), crece si el núcleo entrega algo mayor y se acota a un máximo
+// sano para que un tamaño corrupto no agote la memoria.
+#define FB_MIN_W 772
+#define FB_MIN_H 416
+#define FB_MAX_W 4096
+#define FB_MAX_H 4096
+#define FB_MAX_PIXELS (16u * 1024u * 1024u)
+static uint32_t* framebuf = NULL;
+static size_t framebuf_cap = 0; // píxeles
+static unsigned frame_w = 256, frame_h = 384;
+static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Botones libretro: 0 B,1 Y,2 Select,3 Start,4-7 cruceta,8 A,9 X,
+// 10 L,11 R,12 L2 micrófono,13 R2 swap,14 L3 tapa,15 R3 touch.
 static volatile int buttons[16];
 static volatile int touch_pressed = 0;
 static volatile int skip_video = 0;
 static volatile int touch_x = 0, touch_y = 0; // -32768..32767 sobre todo el frame
+static volatile int analog_rx = 0, analog_ry = 0; // analógico derecho
+static volatile int analog_lx = 0, analog_ly = 0; // izquierdo (por si acaso)
 static char system_dir[1024] = "";
-#define MAX_OPTS 16
+#define MAX_OPTS 48
 static char opt_keys[MAX_OPTS][64];
-static char opt_vals[MAX_OPTS][64];
+static char opt_vals[MAX_OPTS][128];
 static int opt_count = 0;
+static volatile int variable_update = 0;
 static char save_dir[1024] = "";
 static int core_initialized = 0;
 static int game_loaded = 0;
@@ -89,6 +124,48 @@ static int game_loaded = 0;
 static int16_t audio_buf[AUDIO_CAP];
 static volatile size_t audio_head = 0, audio_tail = 0;
 static pthread_mutex_t audio_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void core_log(unsigned level, const char* fmt, ...) {
+    (void)level;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "OrangeDS-core", "%s", buf);
+}
+
+// Valores por defecto de las opciones del núcleo (software 1x, sin GL).
+// Java fija las suyas con setOption antes de cargar; esto solo cubre lo
+// que Java no toque.
+static const struct { const char* key; const char* value; } OPT_DEFAULTS[] = {
+    { "melonds_console_mode", "DS" },
+    { "melonds_boot_directly", "enabled" },
+    { "melonds_use_fw_settings", "disabled" },
+    { "melonds_language", "Spanish" },
+    { "melonds_randomize_mac_address", "disabled" },
+    { "melonds_dsi_sdcard", "disabled" },
+    { "melonds_threaded_renderer", "enabled" },
+    { "melonds_opengl_renderer", "disabled" },
+    { "melonds_opengl_resolution", "1x native (256x192)" },
+    { "melonds_opengl_better_polygons", "disabled" },
+    { "melonds_opengl_filtering", "nearest" },
+    { "melonds_mic_input", "Blow Noise" },
+    { "melonds_audio_bitrate", "Automatic" },
+    { "melonds_audio_interpolation", "Linear" },
+    { "melonds_touch_mode", "Touch" },
+    { "melonds_swapscreen_mode", "Toggle" },
+    { "melonds_screen_layout", "Top/Bottom" },
+    { "melonds_screen_gap", "0" },
+    { "melonds_hybrid_small_screen", "Bottom" },
+    { "melonds_hybrid_ratio", "2" },
+    { "melonds_jit_enable", "enabled" },
+    { "melonds_jit_block_size", "32" },
+    { "melonds_jit_branch_optimisations", "enabled" },
+    { "melonds_jit_literal_optimisations", "enabled" },
+    { "melonds_jit_fast_memory", "enabled" },
+    { NULL, NULL },
+};
 
 static bool env_cb(unsigned cmd, void* data) {
     switch (cmd) {
@@ -101,41 +178,37 @@ static bool env_cb(unsigned cmd, void* data) {
             *(const char**)data = system_dir; return true;
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
             *(const char**)data = save_dir; return true;
+        case RETRO_ENVIRONMENT_GET_USERNAME:
+            *(const char**)data = "Brandon"; return true;
+        case RETRO_ENVIRONMENT_GET_LANGUAGE:
+            *(unsigned*)data = RETRO_LANGUAGE_SPANISH; return true;
+        case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+            ((struct retro_log_callback*)data)->log = core_log; return true;
+        case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+            return true; // input_state_cb responde al id 256 (máscara)
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             struct retro_variable* var = (struct retro_variable*)data;
             if (!var->key) { var->value = NULL; return false; }
             for (int i = 0; i < opt_count; i++)
                 if (!strcmp(var->key, opt_keys[i])) { var->value = opt_vals[i]; return true; }
-            // Perfil Rendimiento del prototipo: JIT + renderer por hilos, 1x, arranque directo.
-            if (!strcmp(var->key, "melonds_jit_enable")) var->value = "enabled";
-            else if (!strcmp(var->key, "melonds_threaded_renderer")) var->value = "enabled";
-            else if (!strcmp(var->key, "melonds_boot_directly")) var->value = "enabled";
-            else if (!strcmp(var->key, "melonds_screen_layout")) var->value = "Top/Bottom";
-            else if (!strcmp(var->key, "melonds_touch_mode")) var->value = "Touch";
-            else if (!strcmp(var->key, "melonds_opengl_renderer")) var->value = "disabled";
-            else if (!strcmp(var->key, "melonds_console_mode")) var->value = "DS";
-            else if (!strcmp(var->key, "melonds_jit_block_size")) var->value = "32";
-            else if (!strcmp(var->key, "melonds_jit_branch_optimisations")) var->value = "enabled";
-            else if (!strcmp(var->key, "melonds_jit_literal_optimisations")) var->value = "enabled";
-            else if (!strcmp(var->key, "melonds_jit_fast_memory")) var->value = "enabled";
-            else if (!strcmp(var->key, "melonds_audio_bitrate")) var->value = "Automatic";
-            else if (!strcmp(var->key, "melonds_audio_interpolation")) var->value = "Linear";
-            else if (!strcmp(var->key, "melonds_screen_gap")) var->value = "0";
-            else if (!strcmp(var->key, "melonds_language")) var->value = "Spanish";
-            else if (!strcmp(var->key, "melonds_use_fw_settings")) var->value = "disabled";
-            else if (!strcmp(var->key, "melonds_dsi_sdcard")) var->value = "disabled";
-            else if (!strcmp(var->key, "melonds_randomize_mac_address")) var->value = "disabled";
-            else { var->value = NULL; return false; }
-            return true;
+            for (int i = 0; OPT_DEFAULTS[i].key; i++)
+                if (!strcmp(var->key, OPT_DEFAULTS[i].key)) {
+                    var->value = OPT_DEFAULTS[i].value; return true;
+                }
+            var->value = NULL; return false;
         }
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-            *(bool*)data = false; return true;
+            // El núcleo pregunta cada frame; solo se avisa una vez por
+            // cambio para que relea opciones (layout, mic, etc.).
+            *(bool*)data = variable_update ? true : false;
+            variable_update = 0;
+            return true;
         case RETRO_ENVIRONMENT_GET_CAN_DUPE:
             *(bool*)data = true; return true;
         case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
-            *(unsigned*)data = 0; return true;
-        case RETRO_ENVIRONMENT_GET_LANGUAGE:
-            *(unsigned*)data = 0; return true;
+            *(unsigned*)data = 2; return true;
+        case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION:
+            *(unsigned*)data = 1; return true;
         case RETRO_ENVIRONMENT_SET_VARIABLES:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
@@ -145,26 +218,49 @@ static bool env_cb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
         case RETRO_ENVIRONMENT_SET_GEOMETRY:
         case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+        case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
+        case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
         case RETRO_ENVIRONMENT_SET_MESSAGE:
+        case RETRO_ENVIRONMENT_SET_MESSAGE_EXT:
             return true;
         default:
             return false;
     }
 }
 
+static bool ensure_framebuf(unsigned width, unsigned height) {
+    size_t need = (size_t)width * height;
+    size_t min_cap = (size_t)FB_MIN_W * FB_MIN_H;
+    if (need < min_cap) need = min_cap;
+    if (framebuf && framebuf_cap >= need) return true;
+    uint32_t* nb = (uint32_t*)realloc(framebuf, need * sizeof(uint32_t));
+    if (!nb) return false;
+    framebuf = nb;
+    framebuf_cap = need;
+    return true;
+}
+
 static void video_cb(const void* data, unsigned width, unsigned height, size_t pitch) {
     if (!data || width == 0 || height == 0) return;
-    if (width > MAX_W) width = MAX_W;
-    if (height > MAX_H) height = MAX_H;
-    frame_w = width; frame_h = height;
-    if (skip_video) return; // frameskip: el núcleo sigue, solo no copiamos el frame
-    const uint8_t* src = (const uint8_t*)data;
-    if (width == MAX_W && pitch == (size_t)width * 4) {
-        memcpy(framebuf, src, (size_t)width * height * 4);
+    if (width > FB_MAX_W || height > FB_MAX_H) return;
+    if ((size_t)width * height > FB_MAX_PIXELS) return;
+    if (pitch < (size_t)width * 4) return;
+    pthread_mutex_lock(&frame_lock);
+    if (!ensure_framebuf(width, height)) {
+        pthread_mutex_unlock(&frame_lock);
         return;
     }
-    for (unsigned y = 0; y < height; y++)
-        memcpy(framebuf + y * MAX_W, src + y * pitch, width * 4);
+    frame_w = width; frame_h = height;
+    if (!skip_video) { // frameskip: el núcleo sigue, solo no copiamos
+        const uint8_t* src = (const uint8_t*)data;
+        if (pitch == (size_t)width * 4) {
+            memcpy(framebuf, src, (size_t)width * height * 4);
+        } else {
+            for (unsigned y = 0; y < height; y++)
+                memcpy(framebuf + (size_t)y * width, src + y * pitch, width * 4);
+        }
+    }
+    pthread_mutex_unlock(&frame_lock);
 }
 
 static void audio_push(const int16_t* samples, size_t frames) {
@@ -196,9 +292,26 @@ static void audio_cb(int16_t l, int16_t r) { int16_t s[2] = {l, r}; audio_push(s
 static size_t audio_batch_cb(const int16_t* data, size_t frames) { audio_push(data, frames); return frames; }
 static void input_poll_cb(void) {}
 static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
-    (void)index;
     if (port != 0) return 0;
-    if (device == 1 && id < 16) return buttons[id] ? 1 : 0; // JOYPAD
+    if (device == 1) { // JOYPAD
+        if (id == 256) { // máscara completa (GET_INPUT_BITMASKS)
+            int mask = 0;
+            for (int i = 0; i < 16; i++) if (buttons[i]) mask |= (1 << i);
+            return (int16_t)mask;
+        }
+        if (id < 16) return buttons[id] ? 1 : 0;
+        return 0;
+    }
+    if (device == 5) { // ANALOG: índice 0 izquierdo, 1 derecho
+        if (index == 1) {
+            if (id == 0) return (int16_t)analog_rx;
+            if (id == 1) return (int16_t)analog_ry;
+        } else if (index == 0) {
+            if (id == 0) return (int16_t)analog_lx;
+            if (id == 1) return (int16_t)analog_ly;
+        }
+        return 0;
+    }
     if (device == 6) { // POINTER
         if (id == 0) return (int16_t)touch_x;
         if (id == 1) return (int16_t)touch_y;
@@ -208,15 +321,25 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
 }
 
 #define SYM(name) do { R.name = dlsym(core_handle, "retro_" #name); if (!R.name) return JNI_FALSE; } while (0)
+#define SYM_OPT(name) do { R.name = dlsym(core_handle, "retro_" #name); } while (0)
 
 JNIEXPORT jboolean JNICALL
 Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring corePath, jstring sysDir, jstring saveDir) {
     (void)clazz;
+    if (!corePath || !sysDir || !saveDir) return JNI_FALSE;
     const char* path = (*env)->GetStringUTFChars(env, corePath, NULL);
     const char* sd = (*env)->GetStringUTFChars(env, sysDir, NULL);
     const char* vd = (*env)->GetStringUTFChars(env, saveDir, NULL);
+    if (!path || !sd || !vd) {
+        if (path) (*env)->ReleaseStringUTFChars(env, corePath, path);
+        if (sd) (*env)->ReleaseStringUTFChars(env, sysDir, sd);
+        if (vd) (*env)->ReleaseStringUTFChars(env, saveDir, vd);
+        return JNI_FALSE;
+    }
     strncpy(system_dir, sd, sizeof(system_dir) - 1);
+    system_dir[sizeof(system_dir) - 1] = 0;
     strncpy(save_dir, vd, sizeof(save_dir) - 1);
+    save_dir[sizeof(save_dir) - 1] = 0;
     if (!core_handle) core_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     (*env)->ReleaseStringUTFChars(env, corePath, path);
     (*env)->ReleaseStringUTFChars(env, sysDir, sd);
@@ -228,6 +351,10 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
     SYM(set_controller_port_device); SYM(reset); SYM(run);
     SYM(load_game); SYM(unload_game); SYM(get_memory_data); SYM(get_memory_size);
     SYM(serialize_size); SYM(serialize); SYM(unserialize);
+    SYM_OPT(load_game_special); SYM_OPT(cheat_reset); SYM_OPT(cheat_set);
+    pthread_mutex_lock(&frame_lock);
+    ensure_framebuf(FB_MIN_W, FB_MIN_H);
+    pthread_mutex_unlock(&frame_lock);
     if (core_initialized) return JNI_TRUE; // ya inicializado: no re-init
     R.set_environment(env_cb);
     R.set_video_refresh(video_cb);
@@ -241,33 +368,77 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
     return JNI_TRUE;
 }
 
+// Lee un archivo completo con tope de tamaño; NULL si falla.
+static void* read_whole_file(const char* path, long min_size, long max_size, long* out_size) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f);
+    if (size < min_size || size > max_size || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f); return NULL;
+    }
+    void* data = malloc(size > 0 ? size : 1);
+    if (!data || fread(data, 1, size, f) != (size_t)size) {
+        fclose(f); free(data); return NULL;
+    }
+    fclose(f);
+    *out_size = size;
+    return data;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_zakponeck_orangeds_Native_loadGame(JNIEnv* env, jclass clazz, jstring romPath) {
     (void)clazz;
-    if (!core_initialized || !R.load_game) return JNI_FALSE;
+    if (!core_initialized || !R.load_game || !romPath) return JNI_FALSE;
     const char* path = (*env)->GetStringUTFChars(env, romPath, NULL);
     if (!path) return JNI_FALSE;
-    FILE* f = fopen(path, "rb");
-    if (!f) { (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE; }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f); (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE;
-    }
-    long size = ftell(f);
-    if (size < 512 || size > 1024L * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f); (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE;
-    }
-    void* data = malloc(size);
-    if (!data || fread(data, 1, size, f) != (size_t)size) {
-        fclose(f); free(data);
-        (*env)->ReleaseStringUTFChars(env, romPath, path);
-        return JNI_FALSE;
-    }
-    fclose(f);
+    long size = 0;
+    void* data = read_whole_file(path, 512, 1024L * 1024 * 1024, &size);
+    if (!data) { (*env)->ReleaseStringUTFChars(env, romPath, path); return JNI_FALSE; }
     struct retro_game_info info = { path, data, (size_t)size, NULL };
     bool ok = R.load_game(&info);
     game_loaded = ok ? 1 : 0;
     free(data);
     (*env)->ReleaseStringUTFChars(env, romPath, path);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// DS en slot 1 + GBA en slot 2 (subsystem SLOT_1_2_BOOT del núcleo).
+// Si no hay GBA o el núcleo no trae el símbolo, cae a loadGame normal.
+JNIEXPORT jboolean JNICALL
+Java_com_zakponeck_orangeds_Native_loadGameSpecial(JNIEnv* env, jclass clazz,
+        jstring romPath, jstring gbaPath) {
+    (void)clazz;
+    if (!core_initialized || !romPath) return JNI_FALSE;
+    if (!gbaPath || !R.load_game_special)
+        return Java_com_zakponeck_orangeds_Native_loadGame(env, clazz, romPath);
+    const char* path = (*env)->GetStringUTFChars(env, romPath, NULL);
+    const char* gba = (*env)->GetStringUTFChars(env, gbaPath, NULL);
+    if (!path || !gba || !gba[0]) {
+        if (path) (*env)->ReleaseStringUTFChars(env, romPath, path);
+        if (gba) (*env)->ReleaseStringUTFChars(env, gbaPath, gba);
+        return Java_com_zakponeck_orangeds_Native_loadGame(env, clazz, romPath);
+    }
+    long ds_size = 0, gba_size = 0;
+    void* ds_data = read_whole_file(path, 512, 1024L * 1024 * 1024, &ds_size);
+    void* gba_data = ds_data
+        ? read_whole_file(gba, 256, 64L * 1024 * 1024, &gba_size) : NULL;
+    if (!ds_data || !gba_data) {
+        free(ds_data); free(gba_data);
+        (*env)->ReleaseStringUTFChars(env, romPath, path);
+        (*env)->ReleaseStringUTFChars(env, gbaPath, gba);
+        return JNI_FALSE;
+    }
+    struct retro_game_info infos[2] = {
+        { path, ds_data, (size_t)ds_size, NULL },
+        { gba, gba_data, (size_t)gba_size, NULL },
+    };
+    bool ok = R.load_game_special(SLOT_1_2_BOOT, infos, 2);
+    game_loaded = ok ? 1 : 0;
+    free(ds_data);
+    free(gba_data);
+    (*env)->ReleaseStringUTFChars(env, romPath, path);
+    (*env)->ReleaseStringUTFChars(env, gbaPath, gba);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -282,10 +453,16 @@ Java_com_zakponeck_orangeds_Native_copyFrame(JNIEnv* env, jclass clazz, jobject 
     (void)clazz;
     void* dst = (*env)->GetDirectBufferAddress(env, buffer);
     if (!dst) return 0;
+    jlong cap = (*env)->GetDirectBufferCapacity(env, buffer);
+    pthread_mutex_lock(&frame_lock);
+    if (!framebuf || cap < (jlong)frame_w * frame_h * 4) {
+        pthread_mutex_unlock(&frame_lock);
+        return 0;
+    }
     uint32_t* out = (uint32_t*)dst;
     for (unsigned y = 0; y < frame_h; y++) {
-        const uint32_t* src = framebuf + y * MAX_W;
-        uint32_t* row = out + y * frame_w;
+        const uint32_t* src = framebuf + (size_t)y * frame_w;
+        uint32_t* row = out + (size_t)y * frame_w;
         for (unsigned x = 0; x < frame_w; x++) {
             uint32_t p = src[x]; // XRGB8888 del núcleo
             // Android ARGB_8888 en memoria es RGBA: hay que intercambiar R/B.
@@ -293,12 +470,15 @@ Java_com_zakponeck_orangeds_Native_copyFrame(JNIEnv* env, jclass clazz, jobject 
                      (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
         }
     }
-    return (jint)(frame_w | (frame_h << 16));
+    jint wh = (jint)(frame_w | (frame_h << 16));
+    pthread_mutex_unlock(&frame_lock);
+    return wh;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_zakponeck_orangeds_Native_drainAudio(JNIEnv* env, jclass clazz, jshortArray out) {
     (void)clazz;
+    if (!out) return 0;
     jsize cap = (*env)->GetArrayLength(env, out);
     int16_t tmp[8192];
     size_t want = (size_t)cap;
@@ -333,6 +513,26 @@ Java_com_zakponeck_orangeds_Native_setTouch(JNIEnv* env, jclass clazz, jboolean 
     touch_x = x; touch_y = y;
 }
 
+static int clamp_axis(jint v) {
+    if (v < -32767) return -32767;
+    if (v > 32767) return 32767;
+    return v;
+}
+
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_setAnalogRight(JNIEnv* env, jclass clazz, jint x, jint y) {
+    (void)env; (void)clazz;
+    analog_rx = clamp_axis(x);
+    analog_ry = clamp_axis(y);
+}
+
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_setAnalogLeft(JNIEnv* env, jclass clazz, jint x, jint y) {
+    (void)env; (void)clazz;
+    analog_lx = clamp_axis(x);
+    analog_ly = clamp_axis(y);
+}
+
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_reset(JNIEnv* env, jclass clazz) {
     (void)env; (void)clazz;
@@ -347,7 +547,7 @@ Java_com_zakponeck_orangeds_Native_getSaveRam(JNIEnv* env, jclass clazz) {
     void* data = R.get_memory_data(RETRO_MEMORY_SAVE_RAM);
     if (!size || !data) return NULL;
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)size);
-    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)size, (jbyte*)data);
+    if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)size, (jbyte*)data);
     return arr;
 }
 
@@ -363,7 +563,6 @@ Java_com_zakponeck_orangeds_Native_setSaveRam(JNIEnv* env, jclass clazz, jbyteAr
     (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte*)dst);
 }
 
-
 JNIEXPORT jint JNICALL
 Java_com_zakponeck_orangeds_Native_copyFrameToBitmap(JNIEnv* env, jclass clazz, jobject bitmap) {
     (void)clazz;
@@ -372,19 +571,25 @@ Java_com_zakponeck_orangeds_Native_copyFrameToBitmap(JNIEnv* env, jclass clazz, 
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
     if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return 0;
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
-    unsigned w = frame_w < info.width ? frame_w : info.width;
-    unsigned h = frame_h < info.height ? frame_h : info.height;
-    for (unsigned y = 0; y < h; y++) {
-        const uint32_t* __restrict__ src = framebuf + y * MAX_W;
-        uint32_t* __restrict__ row = (uint32_t*)((uint8_t*)pixels + y * info.stride);
-        for (unsigned x = 0; x < w; x++) {
-            uint32_t p = src[x]; // XRGB8888 -> RGBA8888 en memoria Android
-            row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
-                     (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
+    pthread_mutex_lock(&frame_lock);
+    jint wh = 0;
+    if (framebuf) {
+        unsigned w = frame_w < info.width ? frame_w : info.width;
+        unsigned h = frame_h < info.height ? frame_h : info.height;
+        for (unsigned y = 0; y < h; y++) {
+            const uint32_t* __restrict__ src = framebuf + (size_t)y * frame_w;
+            uint32_t* __restrict__ row = (uint32_t*)((uint8_t*)pixels + y * info.stride);
+            for (unsigned x = 0; x < w; x++) {
+                uint32_t p = src[x]; // XRGB8888 -> RGBA8888 en memoria Android
+                row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
+                         (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
+            }
         }
+        wh = (jint)(frame_w | (frame_h << 16));
     }
+    pthread_mutex_unlock(&frame_lock);
     AndroidBitmap_unlockPixels(env, bitmap);
-    return (jint)(frame_w | (frame_h << 16));
+    return wh;
 }
 
 JNIEXPORT void JNICALL
@@ -422,6 +627,9 @@ Java_com_zakponeck_orangeds_Native_unload(JNIEnv* env, jclass clazz) {
     core_initialized = 0;
     memset((void*)buttons, 0, sizeof(buttons));
     touch_pressed = 0;
+    analog_rx = analog_ry = analog_lx = analog_ly = 0;
+    skip_video = 0;
+    variable_update = 0;
     pthread_mutex_lock(&audio_lock);
     audio_head = audio_tail = 0;
     pthread_mutex_unlock(&audio_lock);
@@ -430,17 +638,26 @@ Java_com_zakponeck_orangeds_Native_unload(JNIEnv* env, jclass clazz) {
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_setOption(JNIEnv* env, jclass clazz, jstring key, jstring value) {
     (void)clazz;
+    if (!key || !value) return;
     const char* k = (*env)->GetStringUTFChars(env, key, NULL);
     const char* v = (*env)->GetStringUTFChars(env, value, NULL);
-    int slot = -1;
-    for (int i = 0; i < opt_count; i++) if (!strcmp(k, opt_keys[i])) slot = i;
-    if (slot < 0 && opt_count < MAX_OPTS) slot = opt_count++;
-    if (slot >= 0) {
-        strncpy(opt_keys[slot], k, 63); opt_keys[slot][63] = 0;
-        strncpy(opt_vals[slot], v, 63); opt_vals[slot][63] = 0;
+    if (k && v && k[0]) {
+        int slot = -1;
+        for (int i = 0; i < opt_count; i++) if (!strcmp(k, opt_keys[i])) slot = i;
+        if (slot < 0 && opt_count < MAX_OPTS) slot = opt_count++;
+        if (slot >= 0) {
+            char new_val[128];
+            strncpy(new_val, v, sizeof(new_val) - 1);
+            new_val[sizeof(new_val) - 1] = 0;
+            if (strcmp(opt_keys[slot], k) != 0 || strcmp(opt_vals[slot], new_val) != 0) {
+                strncpy(opt_keys[slot], k, 63); opt_keys[slot][63] = 0;
+                strcpy(opt_vals[slot], new_val);
+                variable_update = 1; // el núcleo relee en el próximo frame
+            }
+        }
     }
-    (*env)->ReleaseStringUTFChars(env, key, k);
-    (*env)->ReleaseStringUTFChars(env, value, v);
+    if (k) (*env)->ReleaseStringUTFChars(env, key, k);
+    if (v) (*env)->ReleaseStringUTFChars(env, value, v);
 }
 
 JNIEXPORT jint JNICALL
@@ -471,10 +688,65 @@ Java_com_zakponeck_orangeds_Native_unserializeState(JNIEnv* env, jclass clazz, j
     (void)clazz;
     if (!core_initialized || !game_loaded || !R.unserialize || !data) return JNI_FALSE;
     jsize len = (*env)->GetArrayLength(env, data);
-    void* buf = malloc(len > 0 ? len : 1);
+    if (len <= 0) return JNI_FALSE;
+    void* buf = malloc(len);
     if (!buf) return JNI_FALSE;
     (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte*)buf);
     bool ok = R.unserialize(buf, (size_t)len);
     free(buf);
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_cheatReset(JNIEnv* env, jclass clazz) {
+    (void)env; (void)clazz;
+    if (core_initialized && game_loaded && R.cheat_reset) R.cheat_reset();
+}
+
+// Truco Action Replay seguro. El núcleo hace memcpy(Name, code, 128) y
+// mete cada token en Code[128] sin validar: aquí se valida todo antes y
+// se le pasa un buffer con padding de ceros de sobra.
+// Formato aceptado: palabras hex de 1..8 dígitos separadas por espacio,
+// '+' o salto de línea, en pares (dirección valor). Máx. 128 palabras.
+// Devuelve false si el código no es válido (no se aplica nada).
+JNIEXPORT jboolean JNICALL
+Java_com_zakponeck_orangeds_Native_cheatSet(JNIEnv* env, jclass clazz,
+        jint index, jboolean enabled, jstring code) {
+    (void)clazz;
+    if (!core_initialized || !game_loaded || !R.cheat_set || !code) return JNI_FALSE;
+    if (index < 0 || index > 1024) return JNI_FALSE;
+    const char* src = (*env)->GetStringUTFChars(env, code, NULL);
+    if (!src) return JNI_FALSE;
+    // Buffer normalizado con padding: el núcleo lee 128 bytes fijos.
+    static const size_t NORM_CAP = 128 * 9 + 256;
+    char* norm = (char*)calloc(1, NORM_CAP);
+    if (!norm) {
+        (*env)->ReleaseStringUTFChars(env, code, src);
+        return JNI_FALSE;
+    }
+    int words = 0;
+    size_t out = 0;
+    bool valid = true;
+    const char* p = src;
+    while (valid && *p) {
+        while (*p && (isspace((unsigned char)*p) || *p == '+')) p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && isxdigit((unsigned char)*p)) p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0 || len > 8) { valid = false; break; }
+        if (*p && !isspace((unsigned char)*p) && *p != '+') { valid = false; break; }
+        if (words >= 128) { valid = false; break; }
+        if (words > 0) norm[out++] = '+';
+        for (size_t i = len; i < 8; i++) norm[out++] = '0'; // padding a 8 dígitos
+        for (size_t i = 0; i < len; i++)
+            norm[out++] = (char)toupper((unsigned char)start[i]);
+        words++;
+    }
+    norm[out] = 0;
+    if (words == 0 || (words & 1)) valid = false; // pares dirección/valor
+    if (valid) R.cheat_set((unsigned)index, enabled ? true : false, norm);
+    free(norm);
+    (*env)->ReleaseStringUTFChars(env, code, src);
+    return valid ? JNI_TRUE : JNI_FALSE;
 }

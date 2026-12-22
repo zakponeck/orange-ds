@@ -33,6 +33,9 @@ import com.github.junrar.Archive;
 import com.github.junrar.ArchiveOptions;
 import com.github.junrar.rarfile.FileHeader;
 
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
+import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -50,20 +53,51 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
-// Orange DS v1.7: biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes, búsqueda
-// y ajustes por juego. Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md).
+// Orange DS v2.0: biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
+// respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
+// Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
 public class MainActivity extends Activity {
     private GridLayout grid;
     private TextView countLabel;
     private Button clearSearchButton;
-    private File romsDir, coversDir;
+    private File romsDir, coversDir, savesDir, statesDir, systemDir, gbaDir;
     private SharedPreferences prefs;
     private String query = "";
-    private int sortMode = 0; // 0 recientes, 1 nombre, 2 tamaño, 3 favoritos
+    private int sortMode = 0; // 0 recientes, 1 nombre, 2 tamaño, 3 favoritos, 4 tiempo jugado
     private String pendingCoverRom = null;
+    private String pendingRomName = null; // juego destino de los SAF 3..7
     private static final long MAX_ROM_BYTES = 1024L * 1024 * 1024;
     private static final long MAX_TOTAL_BYTES = 1536L * 1024 * 1024;
+    private static final long MAX_SAV_BYTES = 16L * 1024 * 1024;
+    private static final long MAX_STATE_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_GBA_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_BACKUP_TOTAL_BYTES = 512L * 1024 * 1024;
+    // Códigos SAF: 1 importar ROM y 2 portada son los históricos; no reutilizar.
+    private static final int REQ_IMPORT_ROM = 1;
+    private static final int REQ_COVER = 2;
+    private static final int REQ_EXPORT_SAV = 3;
+    private static final int REQ_IMPORT_SAV = 4;
+    private static final int REQ_EXPORT_BACKUP = 5;
+    private static final int REQ_IMPORT_BACKUP = 6;
+    private static final int REQ_GBA_SLOT = 7;
+    private static final int REQ_SYSTEM_FILES = 8;
+    // Únicos nombres aceptados en files/system (los aporta el usuario).
+    private static final String[] SYSTEM_FILES = {
+            "bios7.bin", "bios9.bin", "firmware.bin",
+            "dsi_bios7.bin", "dsi_bios9.bin", "dsi_firmware.bin",
+            "dsi_nand.bin", "dsi_sd_card.bin"};
+    // Todas las claves de ajustes por juego (prefijo game_<romName>_).
+    // «smooth» y «audio_volume» son heredadas del emulador y también se borran;
+    // los trucos (cheats) y el slot GBA (gba_path/gba_name) van aparte y se conservan.
+    private static final String[] GAME_SETTING_KEYS = {
+            "profile", "frameskip", "screen_mode", "layout", "audio", "filter",
+            "jit", "jit_block", "threaded", "console_mode", "dsi_sd",
+            "boot_direct", "fw_settings", "language", "mic_type", "random_mac",
+            "wifi_local", "vibration", "turbo_a", "turbo_b", "stylus_zoom",
+            "rewind", "smooth", "audio_volume"};
     // Portadas cacheadas: refrescar/buscar ya no redecodifica cada imagen
     // ni relee el banner de cada ROM en el hilo de la interfaz.
     private final android.util.LruCache<String, Bitmap> coverCache =
@@ -82,9 +116,13 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("orange_ds", MODE_PRIVATE);
-        sortMode = Math.max(0, Math.min(3, prefs.getInt("sort", 0)));
+        sortMode = Math.max(0, Math.min(4, prefs.getInt("sort", 0)));
         romsDir = new File(getFilesDir(), "roms"); romsDir.mkdirs();
         coversDir = new File(getFilesDir(), "covers"); coversDir.mkdirs();
+        savesDir = new File(getFilesDir(), "saves"); savesDir.mkdirs();
+        statesDir = new File(getFilesDir(), "states"); statesDir.mkdirs();
+        systemDir = new File(getFilesDir(), "system"); systemDir.mkdirs();
+        gbaDir = new File(getFilesDir(), "gba"); gbaDir.mkdirs();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -109,7 +147,7 @@ public class MainActivity extends Activity {
         });
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS  v1.7");
+        title.setText("🍊 Orange DS  v2.0");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -177,14 +215,14 @@ public class MainActivity extends Activity {
         Button add = new Button(this);
         addButton = add;
         add.setText("➕ Agregar ROM");
-        add.setContentDescription("Agregar ROM .nds, .zip o .rar a la biblioteca");
+        add.setContentDescription("Agregar ROM .nds, .dsi o .ids, o un .zip, .rar o .7z que las contenga");
         styleMainButton(add);
         add.setOnClickListener(v -> {
             if (importing) { toast("Ya hay una importación en curso…"); return; }
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
-            startActivityForResult(i, 1);
+            startActivityForResult(i, REQ_IMPORT_ROM);
         });
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1);
@@ -193,11 +231,11 @@ public class MainActivity extends Activity {
         Button sort = new Button(this);
         styleMainButton(sort);
         Runnable sortLabel = () -> sort.setText("Orden: " + new String[]{
-                "Recientes", "Nombre", "Tamaño", "Favoritos"}[sortMode]);
+                "Recientes", "Nombre", "Tamaño", "Favoritos", "Tiempo jugado"}[sortMode]);
         sortLabel.run();
         sort.setContentDescription("Cambiar el orden de la biblioteca");
         sort.setOnClickListener(v -> {
-            sortMode = (sortMode + 1) % 4;
+            sortMode = (sortMode + 1) % 5;
             prefs.edit().putInt("sort", sortMode).apply();
             sortLabel.run(); refresh();
         });
@@ -206,6 +244,17 @@ public class MainActivity extends Activity {
         sortLp.setMargins(dp(4), 0, 0, 0);
         row.addView(sort, sortLp);
         root.addView(row);
+
+        Button system = new Button(this);
+        system.setText("🧩 Sistema / DSi (BIOS, firmware, NAND…)");
+        system.setContentDescription("Archivos de sistema DS y DSi aportados por ti");
+        styleMainButton(system);
+        system.setOnClickListener(v -> systemDialog());
+        LinearLayout.LayoutParams systemLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        systemLp.setMargins(0, dp(4), 0, 0);
+        root.addView(system, systemLp);
 
         ScrollView scroll = new ScrollView(this);
         grid = new GridLayout(this);
@@ -216,9 +265,9 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         TextView credit = new TextView(this);
-        credit.setText("Toca un juego para jugar · toque largo: favorito, portada, ajustes del juego y más.\n"
-                + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0) · RAR con junrar (UnRAR). "
-                + "Sin juegos ni BIOS incluidos.");
+        credit.setText("Toca un juego para jugar · toque largo: favorito, portada, ajustes, trucos, respaldos y más.\n"
+                + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0) · RAR con junrar (UnRAR) · "
+                + "7z con Apache Commons Compress (Apache-2.0). Sin juegos ni archivos Nintendo incluidos.");
         credit.setTextColor(Color.rgb(170, 160, 150));
         credit.setTextSize(11);
         credit.setGravity(Gravity.CENTER);
@@ -264,7 +313,60 @@ public class MainActivity extends Activity {
     }
 
     static String baseNameOf(File f) {
-        return f.getName().replaceAll("(?i)\\.nds$", "");
+        return f.getName().replaceAll("(?i)\\.(nds|dsi|ids)$", "");
+    }
+
+    static boolean isRomName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(Locale.ROOT);
+        return n.endsWith(".nds") || n.endsWith(".dsi") || n.endsWith(".ids");
+    }
+
+    static String romExtOf(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".dsi")) return ".dsi";
+        if (n.endsWith(".ids")) return ".ids";
+        return ".nds";
+    }
+
+    private File savFileOf(File rom) {
+        return new File(savesDir, baseNameOf(rom) + ".sav");
+    }
+
+    private int stateCountOf(File rom) {
+        String base = baseNameOf(rom);
+        int count = 0;
+        for (int i = 1; i <= 10; i++)
+            if (new File(statesDir, base + ".state" + i).exists()) count++;
+        return count;
+    }
+
+    static String formatPlaytime(long seconds) {
+        if (seconds <= 0) return "0 min";
+        if (seconds < 60) return seconds + " s";
+        long minutes = seconds / 60;
+        if (minutes < 60) return minutes + " min";
+        long hours = minutes / 60;
+        long rest = minutes % 60;
+        return rest == 0 ? hours + " h" : hours + " h " + rest + " min";
+    }
+
+    static String formatLastPlayed(long millis) {
+        return new java.text.SimpleDateFormat("d MMM yyyy", new Locale("es"))
+                .format(new java.util.Date(millis));
+    }
+
+    /** Segundos jugados (playtime_<romName>); acepta long o int. */
+    private long playtimeOf(String romName) {
+        try {
+            return prefs.getLong("playtime_" + romName, 0);
+        } catch (ClassCastException e) {
+            return prefs.getInt("playtime_" + romName, 0);
+        }
+    }
+
+    private String gamePrefixOf(File rom) {
+        return "game_" + rom.getName() + "_";
     }
 
     static String normalize(String s) {
@@ -287,7 +389,7 @@ public class MainActivity extends Activity {
     // (ROMs, portadas, favoritos, recientes, búsqueda, orden, ancho),
     // no se reconstruyen tarjetas ni se reencolan portadas.
     private void refresh(boolean force) {
-        File[] files = romsDir.listFiles((d, n) -> n.toLowerCase().endsWith(".nds"));
+        File[] files = romsDir.listFiles((d, n) -> isRomName(n));
         if (files == null) files = new File[0];
         StringBuilder sig = new StringBuilder();
         sig.append(query).append('|').append(sortMode).append('|')
@@ -297,7 +399,19 @@ public class MainActivity extends Activity {
             sig.append('|').append(f.getName()).append(':').append(f.length())
                     .append(':').append(f.lastModified())
                     .append(':').append(prefs.getBoolean("fav_" + f.getName(), false))
-                    .append(':').append(prefs.getLong("played_" + f.getName(), 0));
+                    .append(':').append(prefs.getLong("played_" + f.getName(), 0))
+                    .append(':').append(playtimeOf(f.getName()));
+            // Al volver del emulador, la tarjeta debe reflejar .sav y estados
+            // nuevos sin reconstruir cuando nada cambió.
+            File sav = savFileOf(f);
+            sig.append(":sav=").append(sav.exists()
+                    ? sav.length() + ":" + sav.lastModified() : "-");
+            String base = baseNameOf(f);
+            for (int i = 1; i <= 10; i++) {
+                File st = new File(statesDir, base + ".state" + i);
+                sig.append(":st").append(i).append('=')
+                        .append(st.exists() ? st.length() : -1);
+            }
         }
         File[] covers = coversDir.listFiles();
         if (covers != null) {
@@ -323,6 +437,12 @@ public class MainActivity extends Activity {
             if (fa != fb) return fa ? -1 : 1;
             return a.getName().compareToIgnoreCase(b.getName());
         };
+        else if (sortMode == 4) cmp = (a, b) -> {
+            long ta = playtimeOf(a.getName());
+            long tb = playtimeOf(b.getName());
+            if (ta != tb) return Long.compare(tb, ta);
+            return a.getName().compareToIgnoreCase(b.getName());
+        };
         else cmp = (a, b) -> {
             long pa = prefs.getLong("played_" + a.getName(), 0);
             long pb = prefs.getLong("played_" + b.getName(), 0);
@@ -344,7 +464,7 @@ public class MainActivity extends Activity {
             emptyBox.setPadding(dp(8), dp(24), dp(8), dp(24));
             TextView empty = new TextView(this);
             empty.setText(files.length == 0
-                    ? "Todavía no hay ROMs en tu biblioteca.\nAgrega un .nds, o un .zip/.rar que lo contenga."
+                    ? "Todavía no hay ROMs en tu biblioteca.\nAgrega un .nds/.dsi/.ids, o un .zip/.rar/.7z que los contenga."
                     : "Ningún juego coincide con «" + query + "».\nPrueba con menos palabras o borra la búsqueda.");
             empty.setTextColor(Color.rgb(220, 205, 190));
             empty.setTextSize(15);
@@ -443,11 +563,21 @@ public class MainActivity extends Activity {
 
         TextView info = new TextView(this);
         long played = prefs.getLong("played_" + rom.getName(), 0);
-        info.setText(formatSize(rom.length()) + ""
-                + (played > 0 ? " · jugado" : " · nuevo"));
+        long playtime = playtimeOf(rom.getName());
+        info.setText(formatSize(rom.length())
+                + " · ⏱ " + formatPlaytime(playtime));
         info.setTextColor(Color.rgb(190, 175, 160));
         info.setTextSize(11);
         card.addView(info);
+
+        TextView info2 = new TextView(this);
+        File sav = savFileOf(rom);
+        info2.setText("Estados " + stateCountOf(rom) + "/10 · "
+                + (sav.exists() ? ".sav ✓" : "sin .sav")
+                + (played > 0 ? " · último: " + formatLastPlayed(played) : " · nuevo"));
+        info2.setTextColor(Color.rgb(170, 155, 140));
+        info2.setTextSize(11);
+        card.addView(info2);
 
         card.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' ')
                 + (fav ? ", favorito" : "") + ". Toque largo para opciones");
@@ -467,12 +597,21 @@ public class MainActivity extends Activity {
     private void gameMenu(File rom) {
         String base = baseNameOf(rom);
         boolean fav = prefs.getBoolean("fav_" + rom.getName(), false);
+        String gbaName = prefs.getString(gamePrefixOf(rom) + "gba_name", null);
+        boolean hasGba = new File(gbaDir, base + ".gba").exists();
         String[] items = {
                 "▶ Jugar",
                 fav ? "☆ Quitar de favoritos" : "★ Agregar a favoritos",
                 "🖼 Cambiar portada (imagen)",
                 "🎨 Portada automática (icono del juego)",
                 "⚙ Ajustes de este juego",
+                "🃏 Trucos Action Replay",
+                "⬆ Exportar partida .sav",
+                "⬇ Importar partida .sav",
+                "📦 Exportar respaldo ZIP del juego",
+                "📥 Importar respaldo ZIP del juego",
+                "🎮 Slot GBA: " + (hasGba
+                        ? (gbaName != null ? gbaName : base + ".gba") : "vacío"),
                 "ℹ Información",
                 "🗑 Borrar ROM de la biblioteca"};
         new AlertDialog.Builder(this)
@@ -483,13 +622,14 @@ public class MainActivity extends Activity {
                         case 1:
                             prefs.edit().putBoolean("fav_" + rom.getName(), !fav).apply();
                             refresh(); break;
-                        case 2:
+                        case 2: {
                             pendingCoverRom = rom.getName();
                             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                             i.addCategory(Intent.CATEGORY_OPENABLE);
                             i.setType("image/*");
-                            startActivityForResult(i, 2);
+                            startActivityForResult(i, REQ_COVER);
                             break;
+                        }
                         case 3: {
                             File c = new File(coversDir, base + ".png");
                             if (!c.exists()) {
@@ -503,12 +643,19 @@ public class MainActivity extends Activity {
                             break;
                         }
                         case 4: gameSettings(rom); break;
-                        case 5: gameInfo(rom); break;
-                        case 6:
+                        case 5: cheatsDialog(rom); break;
+                        case 6: exportSav(rom); break;
+                        case 7: pickForRom(rom, REQ_IMPORT_SAV); break;
+                        case 8: exportBackup(rom); break;
+                        case 9: pickForRom(rom, REQ_IMPORT_BACKUP); break;
+                        case 10: gbaSlotMenu(rom); break;
+                        case 11: gameInfo(rom); break;
+                        case 12:
                             new AlertDialog.Builder(this)
                                     .setTitle("Borrar ROM")
                                     .setMessage("¿Borrar «" + rom.getName()
-                                            + "» de la biblioteca? Tu partida .sav se conserva.")
+                                            + "» de la biblioteca? Tu partida .sav, estados,"
+                                            + " ajustes y trucos se conservan.")
                                     .setPositiveButton("Borrar", (dd, w) -> {
                                         if (rom.delete()) { toast("ROM borrada; tu .sav se conserva"); refresh(); }
                                         else toast("No se pudo borrar la ROM");
@@ -521,89 +668,487 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    /** Ajustes por juego: se guardan con prefijo game_<rom>_ y los lee el emulador. */
+    /** Selector SAF de archivo para una acción sobre este juego. */
+    private void pickForRom(File rom, int requestCode) {
+        if (importing) { toast("Ya hay una importación en curso…"); return; }
+        pendingRomName = rom.getName();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, requestCode);
+    }
+
+    private void createForRom(File rom, int requestCode, String title, String mime) {
+        if (importing) { toast("Ya hay una importación en curso…"); return; }
+        pendingRomName = rom.getName();
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        i.putExtra(Intent.EXTRA_TITLE, title);
+        startActivityForResult(i, requestCode);
+    }
+
+    private void exportSav(File rom) {
+        if (!savFileOf(rom).exists()) {
+            toast("Este juego todavía no tiene partida .sav que exportar");
+            return;
+        }
+        createForRom(rom, REQ_EXPORT_SAV, baseNameOf(rom) + ".sav",
+                "application/octet-stream");
+    }
+
+    private void exportBackup(File rom) {
+        if (backupEntries(rom).isEmpty()) {
+            toast("Todavía no hay .sav, estados ni portada que respaldar");
+            return;
+        }
+        createForRom(rom, REQ_EXPORT_BACKUP,
+                baseNameOf(rom) + "-respaldo-orange-ds.zip", "application/zip");
+    }
+
+    private void gbaSlotMenu(File rom) {
+        String base = baseNameOf(rom);
+        File gba = new File(gbaDir, base + ".gba");
+        String gbaName = prefs.getString(gamePrefixOf(rom) + "gba_name", null);
+        String[] items = gba.exists()
+                ? new String[]{"🎮 Elegir otro archivo GBA (.gba/.zip/.rar/.7z)",
+                        "🗑 Quitar slot GBA"}
+                : new String[]{"🎮 Elegir archivo GBA (.gba/.zip/.rar/.7z)"};
+        new AlertDialog.Builder(this)
+                .setTitle("Slot GBA · " + base.replace('_', ' '))
+                .setMessage(gba.exists()
+                        ? "Actual: " + (gbaName != null ? gbaName : gba.getName())
+                                + " (" + formatSize(gba.length()) + ")"
+                        : "Vacío. Elige una ROM .gba (suelta o en .zip/.rar/.7z)"
+                                + " para el slot GBA de este juego.")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        pickForRom(rom, REQ_GBA_SLOT);
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Quitar slot GBA")
+                                .setMessage("¿Quitar la ROM GBA enlazada a «"
+                                        + base.replace('_', ' ') + "»?")
+                                .setPositiveButton("Quitar", (dd, w) -> {
+                                    boolean ok = !gba.exists() || gba.delete();
+                                    prefs.edit()
+                                            .remove(gamePrefixOf(rom) + "gba_path")
+                                            .remove(gamePrefixOf(rom) + "gba")
+                                            .remove(gamePrefixOf(rom) + "gba_name")
+                                            .apply();
+                                    toast(ok ? "Slot GBA vacío"
+                                            : "No se pudo borrar el archivo GBA");
+                                    refresh();
+                                })
+                                .setNegativeButton("Cancelar", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    /** Ajustes por juego: se guardan con prefijo game_<romName>_ y los lee el emulador. */
     private void gameSettings(File rom) {
-        String p = "game_" + rom.getName() + "_";
+        String p = gamePrefixOf(rom);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), dp(8));
-        Button profileBtn = new Button(this);
-        Button skipBtn = new Button(this);
-        Button layoutBtn = new Button(this);
-        Button audioBtn = new Button(this);
-        Button smoothBtn = new Button(this);
-        Button clearBtn = new Button(this);
-        clearBtn.setText("Usar ajustes generales (borrar los de este juego)");
-        for (Button b : new Button[]{profileBtn, skipBtn, layoutBtn, audioBtn, smoothBtn, clearBtn}) {
-            styleMainButton(b);
-            b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            b.setPadding(dp(14), dp(10), dp(14), dp(10));
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            blp.setMargins(0, dp(3), 0, dp(3));
-            b.setLayoutParams(blp);
-        }
-        Runnable refreshLabels = () -> {
-            int prof = Math.max(0, Math.min(2,
-                    prefs.getInt(p + "profile", prefs.getInt("profile", 0))));
-            profileBtn.setText("Perfil: " + new String[]{"Rendimiento", "Equilibrado", "Calidad"}[prof]);
-            int fs = prefs.getInt(p + "frameskip", prefs.getInt("frameskip", -1));
-            skipBtn.setText("Frameskip: " + (fs < 0 ? "Automático" : fs == 0 ? "Sin saltos" : fs));
-            layoutBtn.setText("Pantallas: " + (prefs.getInt(p + "layout", 0) == 0
-                    ? "Arriba / Abajo" : "Abajo / Arriba"));
-            audioBtn.setText("Audio: " + (prefs.getBoolean(p + "audio",
-                    prefs.getBoolean("audio", true)) ? "Activado" : "Silencio"));
-            smoothBtn.setText("Pantalla: " + (prefs.getBoolean(p + "smooth",
-                    prefs.getBoolean("smooth", false)) ? "Suave" : "Píxel nítido"));
-        };
-        refreshLabels.run();
-        profileBtn.setOnClickListener(v -> {
-            int cur = Math.max(0, Math.min(2,
-                    prefs.getInt(p + "profile", prefs.getInt("profile", 0))));
-            prefs.edit().putInt(p + "profile", (cur + 1) % 3).apply(); refreshLabels.run();
-        });
-        skipBtn.setOnClickListener(v -> {
-            int cur = prefs.getInt(p + "frameskip", prefs.getInt("frameskip", -1)) + 1;
-            if (cur > 3) cur = -1;
-            prefs.edit().putInt(p + "frameskip", cur).apply(); refreshLabels.run();
-        });
-        layoutBtn.setOnClickListener(v -> {
-            int cur = prefs.getInt(p + "layout", 0);
-            prefs.edit().putInt(p + "layout", cur == 0 ? 1 : 0).apply(); refreshLabels.run();
-        });
-        audioBtn.setOnClickListener(v -> {
-            boolean cur = prefs.getBoolean(p + "audio", prefs.getBoolean("audio", true));
-            prefs.edit().putBoolean(p + "audio", !cur).apply(); refreshLabels.run();
-        });
-        smoothBtn.setOnClickListener(v -> {
-            boolean cur = prefs.getBoolean(p + "smooth", prefs.getBoolean("smooth", false));
-            prefs.edit().putBoolean(p + "smooth", !cur).apply(); refreshLabels.run();
-        });
-        clearBtn.setOnClickListener(v -> {
-            SharedPreferences.Editor e = prefs.edit();
-            for (String k : new String[]{"profile", "frameskip", "layout", "audio", "smooth"})
-                e.remove(p + k);
-            e.apply(); refreshLabels.run(); toast("Ajustes del juego borrados");
-        });
-        box.addView(profileBtn); box.addView(skipBtn); box.addView(layoutBtn);
-        box.addView(audioBtn); box.addView(smoothBtn); box.addView(clearBtn);
+
+        sectionLabel(box, "Rendimiento");
+        choiceSetting(box, p, "profile", "Perfil",
+                new String[]{"Rendimiento", "Equilibrado", "Calidad", "Batería", "Automático"},
+                new int[]{0, 1, 2, 3, 4},
+                Math.max(0, Math.min(4, prefs.getInt("profile", 0))), null);
+        choiceSetting(box, p, "frameskip", "Frameskip",
+                new String[]{"Automático", "Sin saltos", "1", "2", "3"},
+                new int[]{-1, 0, 1, 2, 3},
+                Math.max(-1, Math.min(3, prefs.getInt("frameskip", -1))), null);
+        boolSetting(box, p, "jit", "JIT (compilación rápida)", true);
+        choiceSetting(box, p, "jit_block", "Bloque JIT",
+                new String[]{"8", "16", "32"}, new int[]{8, 16, 32}, 32, null);
+        boolSetting(box, p, "threaded", "Renderizado en hilos", true);
+
+        sectionLabel(box, "Pantalla y audio");
+        choiceSetting(box, p, "screen_mode", "Modo de pantalla",
+                new String[]{"Doble movable", "Libro izquierda/derecha",
+                        "Solo superior", "Solo inferior táctil",
+                        "Híbrida superior grande", "Híbrida inferior grande"},
+                new int[]{0, 1, 2, 3, 4, 5}, 0, null);
+        choiceSetting(box, p, "layout", "Orden de pantallas (clásico)",
+                new String[]{"Arriba / Abajo", "Abajo / Arriba"},
+                new int[]{0, 1}, 0, null);
+        // Filtro: si nunca se tocó, hereda el «smooth» clásico (suave = 1).
+        int filterDefault = prefs.contains(p + "filter") ? 0
+                : (prefs.getBoolean(p + "smooth",
+                        prefs.getBoolean("smooth", false)) ? 1 : 0);
+        choiceSetting(box, p, "filter", "Filtro de imagen",
+                new String[]{"Píxel", "Suave", "LCD", "CRT"},
+                new int[]{0, 1, 2, 3}, filterDefault,
+                // Mantén «smooth» en sincronía para el emulador clásico.
+                value -> prefs.edit().putBoolean(p + "smooth", value == 1).apply());
+        boolSetting(box, p, "audio", "Audio", prefs.getBoolean("audio", true));
+
+        sectionLabel(box, "Consola / DSi");
+        choiceSetting(box, p, "console_mode", "Consola",
+                new String[]{"DS", "DSi"}, new int[]{0, 1}, 0, null);
+        boolSetting(box, p, "dsi_sd", "Tarjeta SD de DSi", false);
+        boolSetting(box, p, "boot_direct", "Arranque directo al juego", true);
+        boolSetting(box, p, "fw_settings", "Usar ajustes del firmware", false);
+        choiceSetting(box, p, "language", "Idioma de la consola",
+                new String[]{"Japonés", "Inglés", "Francés", "Alemán",
+                        "Italiano", "Español"},
+                new int[]{0, 1, 2, 3, 4, 5}, 5, null);
+        choiceSetting(box, p, "mic_type", "Micrófono",
+                new String[]{"Soplido", "Ruido blanco"}, new int[]{0, 1}, 0, null);
+        boolSetting(box, p, "random_mac", "MAC aleatoria", false);
+        boolSetting(box, p, "wifi_local", "Wi-Fi local (multijugador)", false);
+        TextView note = new TextView(this);
+        note.setText("El modo DSi usa los archivos que importes en «Sistema / DSi»"
+                + " (dsi_bios7.bin, dsi_bios9.bin, dsi_firmware.bin, dsi_nand.bin"
+                + " y, si la activas, dsi_sd_card.bin).");
+        note.setTextColor(Color.rgb(170, 155, 140));
+        note.setTextSize(11);
+        note.setPadding(dp(2), dp(4), dp(2), dp(4));
+        box.addView(note);
+
+        sectionLabel(box, "Entrada y extras");
+        boolSetting(box, p, "vibration", "Vibración", true);
+        boolSetting(box, p, "turbo_a", "Turbo A", false);
+        boolSetting(box, p, "turbo_b", "Turbo B", false);
+        boolSetting(box, p, "stylus_zoom", "Zoom con stylus", false);
+        boolSetting(box, p, "rewind", "Rebobinado", false);
+
+        Button clearBtn = settingsButton(box,
+                "Usar ajustes generales (borrar los de este juego)");
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("⚙ " + baseNameOf(rom).replace('_', ' '))
                 .setView(scroll)
                 .setPositiveButton("Listo", null)
+                .create();
+        clearBtn.setOnClickListener(v -> {
+            SharedPreferences.Editor e = prefs.edit();
+            for (String k : GAME_SETTING_KEYS) e.remove(p + k);
+            e.apply();
+            dialog.dismiss();
+            toast("Ajustes del juego borrados (trucos y slot GBA se conservan)");
+            gameSettings(rom); // reabre con los valores generales
+        });
+        dialog.show();
+    }
+
+    private void sectionLabel(LinearLayout box, String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextColor(Color.rgb(255, 150, 40));
+        label.setTextSize(13);
+        label.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        label.setPadding(dp(2), dp(12), dp(2), dp(2));
+        box.addView(label);
+    }
+
+    private Button settingsButton(LinearLayout box, String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        styleMainButton(b);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        blp.setMargins(0, dp(3), 0, dp(3));
+        b.setLayoutParams(blp);
+        box.addView(b);
+        return b;
+    }
+
+    /** Ajuste entero con lista de opciones; se guarda como int en game_<rom>_<key>. */
+    private void choiceSetting(LinearLayout box, String prefix, String key,
+                               String label, String[] labels, int[] values,
+                               int defaultValue,
+                               java.util.function.IntConsumer onChange) {
+        Button b = settingsButton(box, "");
+        Runnable refreshLabel = () -> {
+            int cur = prefs.getInt(prefix + key, defaultValue);
+            int idx = 0;
+            for (int i = 0; i < values.length; i++)
+                if (values[i] == cur) { idx = i; break; }
+            b.setText(label + ": " + labels[idx]);
+        };
+        refreshLabel.run();
+        b.setOnClickListener(v -> {
+            int cur = prefs.getInt(prefix + key, defaultValue);
+            int checked = 0;
+            for (int i = 0; i < values.length; i++)
+                if (values[i] == cur) { checked = i; break; }
+            new AlertDialog.Builder(this)
+                    .setTitle(label)
+                    .setSingleChoiceItems(labels, checked, (d, which) -> {
+                        prefs.edit().putInt(prefix + key, values[which]).apply();
+                        if (onChange != null) onChange.accept(values[which]);
+                        refreshLabel.run();
+                        d.dismiss();
+                    })
+                    .setNegativeButton("Cancelar", null)
+                    .show();
+        });
+    }
+
+    /** Ajuste sí/no; se guarda como boolean en game_<rom>_<key>. */
+    private void boolSetting(LinearLayout box, String prefix, String key,
+                             String label, boolean defaultValue) {
+        Button b = settingsButton(box, "");
+        Runnable refreshLabel = () -> b.setText(label + ": "
+                + (prefs.getBoolean(prefix + key, defaultValue)
+                        ? "Activado" : "Desactivado"));
+        refreshLabel.run();
+        b.setOnClickListener(v -> {
+            boolean cur = prefs.getBoolean(prefix + key, defaultValue);
+            prefs.edit().putBoolean(prefix + key, !cur).apply();
+            refreshLabel.run();
+        });
+    }
+
+    // ---------- Trucos Action Replay ----------
+    // Pref game_<romName>_cheats: una línea por truco, «enabled|nombre|código»,
+    // enabled = 1/0 y código normalizado como pares «XXXXXXXX XXXXXXXX».
+
+    private List<String[]> parseCheats(File rom) {
+        List<String[]> cheats = new ArrayList<>();
+        String raw = prefs.getString(gamePrefixOf(rom) + "cheats", "");
+        if (raw == null || raw.trim().isEmpty()) return cheats;
+        for (String line : raw.split("\n")) {
+            String[] parts = line.split("\\|", 3);
+            if (parts.length == 3 && !parts[1].trim().isEmpty())
+                cheats.add(new String[]{parts[0].trim(), parts[1].trim(),
+                        parts[2].trim()});
+        }
+        return cheats;
+    }
+
+    private void saveCheats(File rom, List<String[]> cheats) {
+        StringBuilder sb = new StringBuilder();
+        for (String[] c : cheats) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append("1".equals(c[0]) ? "1" : "0").append('|')
+                    .append(c[1]).append('|').append(c[2]);
+        }
+        prefs.edit().putString(gamePrefixOf(rom) + "cheats", sb.toString()).apply();
+    }
+
+    /**
+     * Normaliza un código Action Replay a pares hex de 8 dígitos separados
+     * por espacio, o devuelve null si no es válido (máx. 64 pares).
+     */
+    static String normalizeCheatCode(String input) {
+        if (input == null) return null;
+        String hex = input.replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        if (hex.isEmpty() || hex.length() % 16 != 0
+                || hex.length() > 64 * 16
+                || !hex.matches("[0-9A-F]+")) return null;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < hex.length(); i += 8) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(hex, i, i + 8);
+        }
+        return sb.toString();
+    }
+
+    private void cheatsDialog(File rom) {
+        List<String[]> cheats = parseCheats(rom);
+        String[] items = new String[cheats.size() + 1];
+        for (int i = 0; i < cheats.size(); i++) {
+            String[] c = cheats.get(i);
+            String code = c[2].length() > 35 ? c[2].substring(0, 35) + "…" : c[2];
+            items[i] = ("1".equals(c[0]) ? "☑ " : "☐ ") + c[1] + "\n" + code;
+        }
+        items[cheats.size()] = "➕ Agregar truco";
+        new AlertDialog.Builder(this)
+                .setTitle("🃏 Trucos · " + baseNameOf(rom).replace('_', ' '))
+                .setItems(items, (d, which) -> {
+                    if (which == cheats.size()) {
+                        editCheat(rom, -1);
+                    } else {
+                        cheatOptions(rom, which);
+                    }
+                })
+                .setNegativeButton("Cerrar", null)
                 .show();
+    }
+
+    private void cheatOptions(File rom, int index) {
+        List<String[]> cheats = parseCheats(rom);
+        if (index < 0 || index >= cheats.size()) { cheatsDialog(rom); return; }
+        String[] cheat = cheats.get(index);
+        boolean enabled = "1".equals(cheat[0]);
+        new AlertDialog.Builder(this)
+                .setTitle(cheat[1])
+                .setMessage(cheat[2])
+                .setItems(new String[]{
+                        enabled ? "☐ Desactivar" : "☑ Activar",
+                        "✏ Editar", "🗑 Borrar"}, (d, which) -> {
+                    if (which == 0) {
+                        cheat[0] = enabled ? "0" : "1";
+                        saveCheats(rom, cheats);
+                        cheatsDialog(rom);
+                    } else if (which == 1) {
+                        editCheat(rom, index);
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Borrar truco")
+                                .setMessage("¿Borrar «" + cheat[1] + "»?")
+                                .setPositiveButton("Borrar", (dd, w) -> {
+                                    cheats.remove(index);
+                                    saveCheats(rom, cheats);
+                                    cheatsDialog(rom);
+                                })
+                                .setNegativeButton("Cancelar",
+                                        (dd, w) -> cheatsDialog(rom))
+                                .show();
+                    }
+                })
+                .setNegativeButton("Volver", (d, w) -> cheatsDialog(rom))
+                .show();
+    }
+
+    private void editCheat(File rom, int index) {
+        List<String[]> cheats = parseCheats(rom);
+        String[] existing = index >= 0 && index < cheats.size()
+                ? cheats.get(index) : null;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        EditText nameInput = new EditText(this);
+        nameInput.setHint("Nombre del truco (sin |)");
+        nameInput.setSingleLine(true);
+        if (existing != null) nameInput.setText(existing[1]);
+        box.addView(nameInput);
+        EditText codeInput = new EditText(this);
+        codeInput.setHint("Código Action Replay, pares hex de 8 dígitos\n"
+                + "Ej.: 94000130 FFFB0000");
+        codeInput.setMinLines(3);
+        codeInput.setGravity(Gravity.TOP);
+        if (existing != null) codeInput.setText(existing[2]);
+        box.addView(codeInput);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(existing == null ? "➕ Agregar truco" : "✏ Editar truco")
+                .setView(box)
+                .setPositiveButton("Guardar", null)
+                .setNegativeButton("Cancelar", (d, w) -> cheatsDialog(rom))
+                .create();
+        dialog.show();
+        // Validar sin cerrar el diálogo si el truco no es válido.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String name = nameInput.getText().toString().trim();
+            if (name.isEmpty() || name.contains("|")
+                    || name.contains("\n")) {
+                toast("Pon un nombre sin «|»");
+                return;
+            }
+            String code = normalizeCheatCode(codeInput.getText().toString());
+            if (code == null) {
+                toast("Código no válido: pares hexadecimales de 8 dígitos"
+                        + " (máx. 64 pares), ej. 94000130 FFFB0000");
+                return;
+            }
+            if (existing == null) {
+                cheats.add(new String[]{"1", name, code});
+            } else {
+                existing[1] = name;
+                existing[2] = code;
+            }
+            saveCheats(rom, cheats);
+            dialog.dismiss();
+            toast("Truco guardado");
+            cheatsDialog(rom);
+        });
+    }
+
+    // ---------- Sistema / DSi ----------
+    // Archivos que aporta el usuario en files/system; la app no incluye ninguno.
+
+    private void systemDialog() {
+        String[] items = new String[SYSTEM_FILES.length];
+        for (int i = 0; i < SYSTEM_FILES.length; i++) {
+            File f = new File(systemDir, SYSTEM_FILES[i]);
+            items[i] = f.exists()
+                    ? "✓ " + SYSTEM_FILES[i] + " · " + formatSize(f.length())
+                    : "○ " + SYSTEM_FILES[i] + " · no presente";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("🧩 Sistema / DSi")
+                .setItems(items, (d, which) -> systemFileOptions(SYSTEM_FILES[which]))
+                .setNeutralButton("Importar archivos…", (d, w) -> pickSystemFiles())
+                .setPositiveButton("Cerrar", null)
+                .show();
+    }
+
+    private void systemFileOptions(String name) {
+        File f = new File(systemDir, name);
+        if (!f.exists()) {
+            new AlertDialog.Builder(this)
+                    .setTitle(name)
+                    .setMessage("No está importado. Elige tu archivo «" + name
+                            + "» (el nombre debe coincidir exactamente).")
+                    .setPositiveButton("Importar…", (d, w) -> pickSystemFiles())
+                    .setNegativeButton("Cancelar", (d, w) -> systemDialog())
+                    .show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(name)
+                .setMessage("Presente · " + formatSize(f.length()))
+                .setItems(new String[]{"⬇ Reemplazar importando otro…",
+                        "🗑 Borrar este archivo"}, (d, which) -> {
+                    if (which == 0) {
+                        pickSystemFiles();
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Borrar " + name)
+                                .setMessage("¿Borrar «" + name
+                                        + "» de los archivos de sistema?")
+                                .setPositiveButton("Borrar", (dd, w) -> {
+                                    toast(f.delete() ? name + " borrado"
+                                            : "No se pudo borrar " + name);
+                                    systemDialog();
+                                })
+                                .setNegativeButton("Cancelar",
+                                        (dd, w) -> systemDialog())
+                                .show();
+                    }
+                })
+                .setNegativeButton("Volver", (d, w) -> systemDialog())
+                .show();
+    }
+
+    private void pickSystemFiles() {
+        if (importing) { toast("Ya hay una importación en curso…"); return; }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(i, REQ_SYSTEM_FILES);
+    }
+
+    /** Nombre canónico de sistema si coincide exactamente, o null. */
+    private String systemFileNameOf(String displayName) {
+        String base = baseName(displayName == null ? "" : displayName);
+        for (String name : SYSTEM_FILES)
+            if (name.equalsIgnoreCase(base)) return name;
+        return null;
+    }
+
+    private long systemFileCap(String name) {
+        if (name.equals("dsi_sd_card.bin")) return 2L * 1024 * 1024 * 1024;
+        if (name.equals("dsi_nand.bin")) return 512L * 1024 * 1024;
+        return 16L * 1024 * 1024;
     }
 
     private void gameInfo(File rom) {
         String base = baseNameOf(rom);
-        File sav = new File(new File(getFilesDir(), "saves"), base + ".sav");
-        File states = new File(getFilesDir(), "states");
-        int stateCount = 0;
-        for (int i = 1; i <= 3; i++)
-            if (new File(states, base + ".state" + i).exists()) stateCount++;
+        File sav = savFileOf(rom);
         String code = "";
         try (RandomAccessFile raf = new RandomAccessFile(rom, "r")) {
             byte[] head = new byte[16];
@@ -612,13 +1157,28 @@ public class MainActivity extends Activity {
             String gc = new String(head, 12, 4, "US-ASCII").trim();
             code = "\nTítulo interno: " + title + "\nCódigo de juego: " + gc;
         } catch (Exception ignored) {}
+        long played = prefs.getLong("played_" + rom.getName(), 0);
+        long playtime = playtimeOf(rom.getName());
+        List<String[]> cheats = parseCheats(rom);
+        int cheatsOn = 0;
+        for (String[] c : cheats) if ("1".equals(c[0])) cheatsOn++;
+        File gba = new File(gbaDir, base + ".gba");
+        String gbaName = prefs.getString(gamePrefixOf(rom) + "gba_name", null);
         new AlertDialog.Builder(this)
                 .setTitle(base.replace('_', ' '))
                 .setMessage("Archivo: " + rom.getName()
                         + "\nTamaño: " + formatSize(rom.length()) + code
+                        + "\nTiempo jugado: " + formatPlaytime(playtime)
+                        + "\nÚltimo jugado: " + (played > 0
+                            ? formatLastPlayed(played) : "todavía no")
                         + "\nPartida guardada: " + (sav.exists()
                             ? formatSize(sav.length()) : "todavía no")
-                        + "\nEstados guardados: " + stateCount + " de 3")
+                        + "\nEstados guardados: " + stateCountOf(rom) + " de 10"
+                        + "\nTrucos: " + cheatsOn + " activos de " + cheats.size()
+                        + "\nSlot GBA: " + (gba.exists()
+                            ? (gbaName != null ? gbaName : gba.getName())
+                                    + " (" + formatSize(gba.length()) + ")"
+                            : "vacío"))
                 .setPositiveButton("Cerrar", null)
                 .show();
     }
@@ -724,16 +1284,32 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (res != RESULT_OK || data == null) {
+            if (req == REQ_COVER) pendingCoverRom = null;
+            if (req >= REQ_EXPORT_SAV && req <= REQ_GBA_SLOT) pendingRomName = null;
+            return;
+        }
+        if (req == REQ_SYSTEM_FILES) {
+            List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++)
+                    uris.add(data.getClipData().getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (uris.isEmpty()) return;
+            runBusy("import-system", () -> importSystemFiles(uris),
+                    "No se pudo importar: ", "", this::systemDialog);
+            return;
+        }
         Uri uri = data.getData();
-        if (req == 2 && pendingCoverRom != null) {
-            if (importing) { toast("Ya hay una importación en curso…"); return; }
-            final String romName = pendingCoverRom;
-            pendingCoverRom = null;
-            setImporting(true);
-            new Thread(() -> {
-                String msg;
-                try {
+        if (uri == null) return;
+        switch (req) {
+            case REQ_COVER: {
+                if (pendingCoverRom == null) return;
+                final String romName = pendingCoverRom;
+                pendingCoverRom = null;
+                runBusy("cover", () -> {
                     Bitmap bmp = decodeBoundedUri(uri, 512);
                     if (bmp == null) throw new IOException("imagen no válida");
                     if (bmp.getWidth() > 512 || bmp.getHeight() > 512) {
@@ -751,45 +1327,167 @@ public class MainActivity extends Activity {
                     bmp.recycle();
                     if (!tmp.renameTo(out)) { tmp.delete(); throw new IOException("rename"); }
                     coverCache.evictAll();
-                    msg = "Portada cambiada";
-                } catch (Exception e) {
-                    msg = "No se pudo poner la portada";
+                    return "Portada cambiada";
+                }, "No se pudo poner la portada: ", "", null);
+                break;
+            }
+            case REQ_IMPORT_ROM: {
+                String name = displayName(uri, "juego.nds");
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (!isRomName(name) && !lower.endsWith(".zip")
+                        && !lower.endsWith(".rar") && !lower.endsWith(".7z")) {
+                    toast("Ese archivo no es .nds/.dsi/.ids, .zip, .rar ni .7z");
+                    return;
                 }
-                final String m = msg;
-                runOnUiThread(() -> { setImporting(false); toast(m); refresh(); });
-            }, "cover").start();
-            return;
+                toast(isRomName(name) ? "Copiando ROM…"
+                        : "Descomprimiendo " + name + "…");
+                runBusy("import-rom", () -> {
+                    List<String> added = importRom(uri, name);
+                    return added.size() == 1
+                            ? "ROM agregada: " + added.get(0)
+                            : "ROMs agregadas (" + added.size() + "): "
+                                    + String.join(", ", added);
+                }, "No se pudo importar: ", name, null);
+                break;
+            }
+            case REQ_EXPORT_SAV: {
+                File rom = takePendingRom();
+                if (rom == null) return;
+                runBusy("export-sav", () -> {
+                    File sav = savFileOf(rom);
+                    if (!sav.exists()) throw new IOException("ya no hay .sav");
+                    try (InputStream in = new FileInputStream(sav);
+                         OutputStream out = openOutput(uri)) {
+                        copyStream(in, out);
+                    }
+                    return "Partida .sav exportada";
+                }, "No se pudo exportar la .sav: ", "", null);
+                break;
+            }
+            case REQ_IMPORT_SAV: {
+                File rom = takePendingRom();
+                if (rom == null) return;
+                String name = displayName(uri, "");
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".sav")) {
+                    toast("Elige un archivo .sav");
+                    return;
+                }
+                runBusy("import-sav", () -> importSav(uri, rom),
+                        "No se pudo importar la .sav: ", name, null);
+                break;
+            }
+            case REQ_EXPORT_BACKUP: {
+                File rom = takePendingRom();
+                if (rom == null) return;
+                runBusy("export-backup", () -> {
+                    try (OutputStream out = openOutput(uri)) {
+                        writeBackupZip(rom, out);
+                    }
+                    return "Respaldo ZIP exportado";
+                }, "No se pudo exportar el respaldo: ", "", null);
+                break;
+            }
+            case REQ_IMPORT_BACKUP: {
+                File rom = takePendingRom();
+                if (rom == null) return;
+                String name = displayName(uri, "");
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                    toast("Elige el respaldo .zip de este juego");
+                    return;
+                }
+                runBusy("import-backup", () -> importBackupZip(uri, rom),
+                        "No se pudo importar el respaldo: ", name, null);
+                break;
+            }
+            case REQ_GBA_SLOT: {
+                File rom = takePendingRom();
+                if (rom == null) return;
+                String name = displayName(uri, "");
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (!lower.endsWith(".gba") && !lower.endsWith(".zip")
+                        && !lower.endsWith(".rar") && !lower.endsWith(".7z")) {
+                    toast("Elige un .gba, o un .zip/.rar/.7z que lo contenga");
+                    return;
+                }
+                toast("Preparando slot GBA…");
+                runBusy("import-gba", () -> {
+                    String entryName = extractGba(uri, name,
+                            new File(gbaDir, baseNameOf(rom) + ".gba"));
+                    prefs.edit()
+                            .putString(gamePrefixOf(rom) + "gba_path",
+                                    new File(gbaDir, baseNameOf(rom) + ".gba")
+                                            .getAbsolutePath())
+                            .putString(gamePrefixOf(rom) + "gba_name", entryName)
+                            .apply();
+                    return "Slot GBA listo: " + entryName;
+                }, "No se pudo preparar el slot GBA: ", name, null);
+                break;
+            }
+            default:
+                break;
         }
-        if (req != 1) return;
-        String name = "juego.nds";
+    }
+
+    private File takePendingRom() {
+        String name = pendingRomName;
+        pendingRomName = null;
+        if (name == null) return null;
+        File rom = new File(romsDir, name);
+        if (!rom.exists()) {
+            toast("Ese juego ya no está en la biblioteca");
+            return null;
+        }
+        return rom;
+    }
+
+    private String displayName(Uri uri, String fallback) {
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0 && c.getString(idx) != null) name = c.getString(idx);
+                if (idx >= 0 && c.getString(idx) != null) return c.getString(idx);
             }
         } catch (Exception ignored) {}
-        String lower = name.toLowerCase();
-        if (!lower.endsWith(".nds") && !lower.endsWith(".zip") && !lower.endsWith(".rar")) {
-            toast("Ese archivo no es .nds, .zip ni .rar");
-            return;
-        }
+        return fallback;
+    }
+
+    private OutputStream openOutput(Uri uri) throws IOException {
+        OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+        if (out == null) throw new IOException("no se pudo abrir el destino");
+        return out;
+    }
+
+    /** Trabajo SAF en segundo plano, uno solo a la vez, con refresco al final. */
+    private void runBusy(String threadName,
+                         java.util.concurrent.Callable<String> task,
+                         String errorPrefix, String errorFile, Runnable afterUi) {
         if (importing) { toast("Ya hay una importación en curso…"); return; }
-        final String fileName = name;
         setImporting(true);
-        toast(lower.endsWith(".nds") ? "Copiando ROM…" : "Descomprimiendo " + fileName + "…");
         new Thread(() -> {
             String msg;
             try {
-                List<String> added = importRom(uri, fileName);
-                msg = added.size() == 1
-                        ? "ROM agregada: " + added.get(0)
-                        : "ROMs agregadas (" + added.size() + "): " + String.join(", ", added);
-            } catch (Exception e) {
-                msg = "No se pudo importar: " + friendlyError(e, fileName);
+                msg = task.call();
+            } catch (Throwable e) {
+                // Ni un Error (p. ej. una librería ausente) debe dejar la
+                // biblioteca bloqueada en «Importando…».
+                msg = errorPrefix + (e instanceof Exception
+                        ? friendlyError((Exception) e, errorFile)
+                        : e.getClass().getSimpleName());
             }
             final String m = msg;
-            runOnUiThread(() -> { setImporting(false); toast(m); refresh(); });
-        }, "import-rom").start();
+            runOnUiThread(() -> {
+                setImporting(false);
+                toast(m);
+                refresh();
+                if (afterUi != null && !destroyed && !isFinishing()) afterUi.run();
+            });
+        }, threadName).start();
+    }
+
+    private void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[131072];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        out.flush();
     }
 
     private Bitmap decodeBoundedUri(Uri uri, int maxPx) throws Exception {
@@ -811,22 +1509,33 @@ public class MainActivity extends Activity {
 
     private String friendlyError(Exception e, String fileName) {
         String s = String.valueOf(e.getMessage());
-        if (s.contains("contraseña") || s.toLowerCase().contains("password")
-                || s.toLowerCase().contains("encrypted")) {
+        String lower = s.toLowerCase(Locale.ROOT);
+        String type = e.getClass().getSimpleName().toLowerCase(Locale.ROOT);
+        if (s.contains("contraseña") || lower.contains("password")
+                || lower.contains("encrypted") || type.contains("password")) {
             return "el archivo tiene contraseña; descomprímelo antes o quítale la clave";
         }
-        if (s.contains("sin .nds")) return s;
-        if (fileName.toLowerCase().endsWith(".rar")) {
+        if (s.contains("commons-io")) return s;
+        if (s.contains("sin ROM") || s.contains("sin respaldo")
+                || s.contains("sin archivos") || s.contains("vacío o dañado")
+                || s.contains("sigue intacta")
+                || s.contains("respaldo previo")) return s;
+        String name = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+        if (name.endsWith(".rar")) {
             return "RAR no legible (" + e.getClass().getSimpleName()
-                    + "); prueba con el .nds suelto o en .zip";
+                    + "); prueba con la ROM suelta o en .zip/.7z";
+        }
+        if (name.endsWith(".7z")) {
+            return "7z no legible (" + e.getClass().getSimpleName()
+                    + "); prueba con la ROM suelta o en .zip";
         }
         return s.equals("null") ? e.getClass().getSimpleName() : s;
     }
 
-    /** Importa .nds suelto o todas las .nds dentro de un .zip/.rar. */
+    /** Importa ROM suelta (.nds/.dsi/.ids) o todas las que traiga un .zip/.rar/.7z. */
     private List<String> importRom(Uri uri, String name) throws Exception {
-        String lower = name.toLowerCase();
-        if (lower.endsWith(".nds")) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (isRomName(name)) {
             File out = destFile(name);
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new IOException("no se pudo abrir el archivo");
@@ -835,41 +1544,64 @@ public class MainActivity extends Activity {
             return Arrays.asList(out.getName());
         }
         if (lower.endsWith(".zip")) return importZip(uri);
+        if (lower.endsWith(".7z")) return import7z(uri);
         return importRar(uri, name);
+    }
+
+    private java.util.Set<String> preExistingRomNames() {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        File[] files = romsDir.listFiles();
+        if (files != null)
+            for (File f : files) names.add(f.getName().toLowerCase(Locale.ROOT));
+        return names;
+    }
+
+    // Si un archivo con varias ROM falla a mitad, las ROM nuevas ya copiadas
+    // se retiran; una ROM que ya existía y fue reemplazada no se borra.
+    private void rollbackAdded(List<File> addedFiles,
+                               java.util.Set<String> preExisting) {
+        for (File f : addedFiles)
+            if (!preExisting.contains(f.getName().toLowerCase(Locale.ROOT)))
+                f.delete();
     }
 
     private List<String> importZip(Uri uri) throws Exception {
         List<String> added = new ArrayList<>();
+        List<File> addedFiles = new ArrayList<>();
         java.util.Set<String> usedNames = new java.util.HashSet<>();
+        java.util.Set<String> preExisting = preExistingRomNames();
         long total = 0;
         try (InputStream raw = getContentResolver().openInputStream(uri);
              ZipInputStream zin = new ZipInputStream(raw)) {
             ZipEntry entry;
             while ((entry = zin.getNextEntry()) != null) {
                 String entryName = entry.getName();
-                if (entry.isDirectory() || !entryName.toLowerCase().endsWith(".nds")) continue;
+                if (entry.isDirectory() || !isRomName(entryName)) continue;
                 if (entry.getSize() > MAX_ROM_BYTES
                         || (entry.getSize() > 0 && total + entry.getSize() > MAX_TOTAL_BYTES))
-                    throw new IOException("archivo demasiado grande (sin .nds válida)");
+                    throw new IOException("archivo demasiado grande (sin ROM válida)");
                 File out = destFileUnique(baseName(entryName), usedNames);
                 long n = copyCapped(zin, out, MAX_ROM_BYTES, 512);
                 total += n;
-                if (total > MAX_TOTAL_BYTES)
-                    throw new IOException("archivo demasiado grande (sin .nds válida)");
                 added.add(out.getName());
+                addedFiles.add(out);
+                if (total > MAX_TOTAL_BYTES)
+                    throw new IOException("archivo demasiado grande (sin ROM válida)");
             }
+        } catch (Exception e) {
+            rollbackAdded(addedFiles, preExisting);
+            throw e;
         }
-        if (added.isEmpty()) throw new IOException("el .zip no trae ninguna .nds (sin .nds)");
+        if (added.isEmpty()) throw new IOException("el .zip no trae ninguna ROM .nds/.dsi/.ids (sin ROM)");
         return added;
     }
 
     private List<String> importRar(Uri uri, String name) throws Exception {
         // junrar necesita el archivo en disco para buscar dentro del RAR.
-        File tmp = new File(getCacheDir(), "import-" + System.currentTimeMillis() + ".rar");
+        File tmp = copyUriToCache(uri, ".rar", MAX_TOTAL_BYTES);
+        List<File> addedFiles = new ArrayList<>();
+        java.util.Set<String> preExisting = preExistingRomNames();
         try {
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                copyCapped(in, tmp, MAX_TOTAL_BYTES);
-            }
             List<String> added = new ArrayList<>();
             java.util.Set<String> usedNames = new java.util.HashSet<>();
             long total = 0;
@@ -883,11 +1615,11 @@ public class MainActivity extends Activity {
                 for (FileHeader header : archive.getFileHeaders()) {
                     String entryName = header.getFileName();
                     if (header.isDirectory() || entryName == null
-                            || !entryName.toLowerCase().endsWith(".nds")) continue;
+                            || !isRomName(entryName)) continue;
                     if (header.isEncrypted()) throw new IOException("el RAR tiene contraseña");
                     if (header.getFullUnpackSize() > MAX_ROM_BYTES
                             || total + header.getFullUnpackSize() > MAX_TOTAL_BYTES) {
-                        throw new IOException("la .nds del RAR es demasiado grande (sin .nds válida)");
+                        throw new IOException("la ROM del RAR es demasiado grande (sin ROM válida)");
                     }
                     File out = destFileUnique(baseName(entryName.replace('\\', '/')), usedNames);
                     File tmpOut = new File(out.getAbsolutePath() + ".tmp");
@@ -899,7 +1631,7 @@ public class MainActivity extends Activity {
                     }
                     if (tmpOut.length() < 512) {
                         tmpOut.delete();
-                        throw new IOException("la .nds del RAR está vacía o dañada (sin .nds válida)");
+                        throw new IOException("la ROM del RAR está vacía o dañada (sin ROM válida)");
                     }
                     if (!tmpOut.renameTo(out)) {
                         tmpOut.delete();
@@ -907,13 +1639,335 @@ public class MainActivity extends Activity {
                     }
                     total += out.length();
                     added.add(out.getName());
+                    addedFiles.add(out);
                 }
             }
-            if (added.isEmpty()) throw new IOException("el .rar no trae ninguna .nds (sin .nds)");
+            if (added.isEmpty()) throw new IOException("el .rar no trae ninguna ROM .nds/.dsi/.ids (sin ROM)");
             return added;
+        } catch (Exception e) {
+            rollbackAdded(addedFiles, preExisting);
+            throw e;
         } finally {
             tmp.delete();
         }
+    }
+
+    private List<String> import7z(Uri uri) throws Exception {
+        // SevenZFile necesita acceso aleatorio: primero a caché, con límite.
+        File tmp = copyUriToCache(uri, ".7z", MAX_TOTAL_BYTES);
+        List<File> addedFiles = new ArrayList<>();
+        java.util.Set<String> preExisting = preExistingRomNames();
+        try {
+            List<String> added = new ArrayList<>();
+            java.util.Set<String> usedNames = new java.util.HashSet<>();
+            long total = 0;
+            try (SevenZFile seven = new SevenZFile(tmp)) {
+                SevenZArchiveEntry entry;
+                while ((entry = seven.getNextEntry()) != null) {
+                    String entryName = entry.getName();
+                    if (entry.isDirectory() || entryName == null
+                            || !isRomName(entryName)) continue;
+                    if (entry.getSize() > MAX_ROM_BYTES
+                            || (entry.getSize() > 0
+                                    && total + entry.getSize() > MAX_TOTAL_BYTES)) {
+                        throw new IOException("la ROM del .7z es demasiado grande (sin ROM válida)");
+                    }
+                    File out = destFileUnique(baseName(entryName), usedNames);
+                    long n;
+                    try (InputStream in = seven.getInputStream(entry)) {
+                        n = copyCapped(in, out, MAX_ROM_BYTES, 512);
+                    }
+                    total += n;
+                    added.add(out.getName());
+                    addedFiles.add(out);
+                    if (total > MAX_TOTAL_BYTES)
+                        throw new IOException("archivo demasiado grande (sin ROM válida)");
+                }
+            }
+            if (added.isEmpty()) throw new IOException("el .7z no trae ninguna ROM .nds/.dsi/.ids (sin ROM)");
+            return added;
+        } catch (LinkageError e) {
+            // Commons Compress necesita commons-io en el APK para leer .7z.
+            rollbackAdded(addedFiles, preExisting);
+            throw new IOException("el soporte .7z está incompleto en esta"
+                    + " compilación (falta commons-io); usa .zip o la ROM suelta");
+        } catch (Exception e) {
+            rollbackAdded(addedFiles, preExisting);
+            throw e;
+        } finally {
+            tmp.delete();
+        }
+    }
+
+    private File copyUriToCache(Uri uri, String suffix, long cap) throws Exception {
+        File tmp = new File(getCacheDir(),
+                "import-" + System.currentTimeMillis() + suffix);
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("no se pudo abrir el archivo");
+            copyCapped(in, tmp, cap);
+        }
+        return tmp;
+    }
+
+    /** Extrae la primera .gba (suelta o en .zip/.rar/.7z) al slot del juego. */
+    private String extractGba(Uri uri, String name, File dest) throws Exception {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".gba")) {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("no se pudo abrir el archivo");
+                copyCapped(in, dest, MAX_GBA_BYTES, 256);
+            }
+            return name;
+        }
+        if (lower.endsWith(".zip")) {
+            try (InputStream raw = getContentResolver().openInputStream(uri);
+                 ZipInputStream zin = new ZipInputStream(raw)) {
+                ZipEntry entry;
+                while ((entry = zin.getNextEntry()) != null) {
+                    if (entry.isDirectory()
+                            || !entry.getName().toLowerCase(Locale.ROOT).endsWith(".gba"))
+                        continue;
+                    if (entry.getSize() > MAX_GBA_BYTES)
+                        throw new IOException("la .gba es demasiado grande (sin ROM GBA válida)");
+                    copyCapped(zin, dest, MAX_GBA_BYTES, 256);
+                    return baseName(entry.getName());
+                }
+            }
+            throw new IOException("el .zip no trae ninguna .gba (sin ROM GBA)");
+        }
+        if (lower.endsWith(".7z")) {
+            File tmp = copyUriToCache(uri, ".7z", MAX_TOTAL_BYTES);
+            try (SevenZFile seven = new SevenZFile(tmp)) {
+                SevenZArchiveEntry entry;
+                while ((entry = seven.getNextEntry()) != null) {
+                    if (entry.isDirectory() || entry.getName() == null
+                            || !entry.getName().toLowerCase(Locale.ROOT).endsWith(".gba"))
+                        continue;
+                    if (entry.getSize() > MAX_GBA_BYTES)
+                        throw new IOException("la .gba es demasiado grande (sin ROM GBA válida)");
+                    try (InputStream in = seven.getInputStream(entry)) {
+                        copyCapped(in, dest, MAX_GBA_BYTES, 256);
+                    }
+                    return baseName(entry.getName());
+                }
+            } catch (LinkageError e) {
+                throw new IOException("el soporte .7z está incompleto en esta"
+                        + " compilación (falta commons-io); usa .zip o el .gba suelto");
+            } finally {
+                tmp.delete();
+            }
+            throw new IOException("el .7z no trae ninguna .gba (sin ROM GBA)");
+        }
+        // .rar
+        File tmp = copyUriToCache(uri, ".rar", MAX_TOTAL_BYTES);
+        try {
+            ArchiveOptions opts = ArchiveOptions.builder()
+                    .maxDictionarySize(512L * 1024 * 1024)
+                    .build();
+            try (Archive archive = new Archive(tmp, opts)) {
+                if (archive.isPasswordProtected())
+                    throw new IOException("el RAR tiene contraseña");
+                for (FileHeader header : archive.getFileHeaders()) {
+                    String entryName = header.getFileName();
+                    if (header.isDirectory() || entryName == null
+                            || !entryName.toLowerCase(Locale.ROOT).endsWith(".gba"))
+                        continue;
+                    if (header.isEncrypted())
+                        throw new IOException("el RAR tiene contraseña");
+                    if (header.getFullUnpackSize() > MAX_GBA_BYTES)
+                        throw new IOException("la .gba es demasiado grande (sin ROM GBA válida)");
+                    File tmpOut = new File(dest.getAbsolutePath() + ".tmp");
+                    try (OutputStream os = new FileOutputStream(tmpOut)) {
+                        archive.extractFile(header, os);
+                    } catch (Exception e) {
+                        tmpOut.delete();
+                        throw e;
+                    }
+                    if (tmpOut.length() < 256 || !tmpOut.renameTo(dest)) {
+                        tmpOut.delete();
+                        throw new IOException("la .gba del RAR está vacía o dañada (sin ROM GBA válida)");
+                    }
+                    return baseName(entryName.replace('\\', '/'));
+                }
+            }
+        } finally {
+            tmp.delete();
+        }
+        throw new IOException("el .rar no trae ninguna .gba (sin ROM GBA)");
+    }
+
+    private String timestamp() {
+        return new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                .format(new java.util.Date());
+    }
+
+    private void copyFileAtomic(File src, File dest, long cap) throws IOException {
+        try (InputStream in = new FileInputStream(src)) {
+            copyCapped(in, dest, cap, 1);
+        }
+    }
+
+    /** Importa una .sav dejando antes un respaldo fechado de la actual. */
+    private String importSav(Uri uri, File rom) throws Exception {
+        File sav = savFileOf(rom);
+        String backupName = null;
+        if (sav.exists()) {
+            File backup = new File(savesDir,
+                    baseNameOf(rom) + ".sav.bak-" + timestamp());
+            copyFileAtomic(sav, backup, MAX_STATE_BYTES);
+            backupName = backup.getName();
+        }
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("no se pudo abrir el archivo");
+            copyCapped(in, sav, MAX_SAV_BYTES, 1);
+        } catch (Exception e) {
+            if (backupName != null)
+                throw new IOException("la .sav no se importó y tu partida"
+                        + " sigue intacta (respaldo previo: " + backupName + ")");
+            throw e;
+        }
+        return "Partida .sav importada" + (backupName != null
+                ? " (respaldo previo: " + backupName + ")" : "");
+    }
+
+    /** Archivos del respaldo ZIP de un juego: entrada ZIP -> archivo local. */
+    private java.util.LinkedHashMap<String, File> backupEntries(File rom) {
+        String base = baseNameOf(rom);
+        java.util.LinkedHashMap<String, File> entries =
+                new java.util.LinkedHashMap<>();
+        File sav = savFileOf(rom);
+        if (sav.exists()) entries.put(base + ".sav", sav);
+        for (int i = 1; i <= 10; i++) {
+            for (String suffix : new String[]{".state" + i,
+                    ".state" + i + ".png", ".state" + i + ".thumb.png",
+                    ".thumb" + i + ".png"}) {
+                File f = new File(statesDir, base + suffix);
+                if (f.exists()) entries.put("states/" + f.getName(), f);
+            }
+        }
+        for (String suffix : new String[]{".autostate", ".autostate.png",
+                ".autostate.thumb.png"}) {
+            File f = new File(statesDir, base + suffix);
+            if (f.exists()) entries.put("states/" + f.getName(), f);
+        }
+        File cover = new File(coversDir, base + ".png");
+        if (cover.exists()) entries.put("covers/" + cover.getName(), cover);
+        return entries;
+    }
+
+    private void writeBackupZip(File rom, OutputStream out) throws IOException {
+        java.util.LinkedHashMap<String, File> entries = backupEntries(rom);
+        if (entries.isEmpty())
+            throw new IOException("todavía no hay nada que respaldar (sin respaldo)");
+        try (ZipOutputStream zout = new ZipOutputStream(
+                new java.io.BufferedOutputStream(out))) {
+            for (java.util.Map.Entry<String, File> e : entries.entrySet()) {
+                zout.putNextEntry(new ZipEntry(e.getKey()));
+                try (InputStream in = new FileInputStream(e.getValue())) {
+                    copyStream(in, zout);
+                }
+                zout.closeEntry();
+            }
+            zout.finish();
+        }
+    }
+
+    /**
+     * Importa el respaldo ZIP de este juego. Solo se aceptan nombres exactos
+     * de este juego (sin rutas del ZIP) y antes de tocar nada se guarda un
+     * respaldo fechado de lo actual en files/backups.
+     */
+    private String importBackupZip(Uri uri, File rom) throws Exception {
+        String base = baseNameOf(rom);
+        java.util.Map<String, File> whitelist = new java.util.HashMap<>();
+        whitelist.put(base + ".sav", savFileOf(rom));
+        for (int i = 1; i <= 10; i++) {
+            for (String suffix : new String[]{".state" + i,
+                    ".state" + i + ".png", ".state" + i + ".thumb.png",
+                    ".thumb" + i + ".png"})
+                whitelist.put(base + suffix, new File(statesDir, base + suffix));
+        }
+        for (String suffix : new String[]{".autostate", ".autostate.png",
+                ".autostate.thumb.png"})
+            whitelist.put(base + suffix, new File(statesDir, base + suffix));
+        whitelist.put(base + ".png", new File(coversDir, base + ".png"));
+
+        int applied = 0;
+        long total = 0;
+        String preBackupName = null;
+        try (InputStream raw = getContentResolver().openInputStream(uri);
+             ZipInputStream zin = new ZipInputStream(raw)) {
+            ZipEntry entry;
+            while ((entry = zin.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                String entryBase = baseName(entry.getName());
+                File dest = whitelist.get(entryBase);
+                if (dest == null) continue;
+                long cap = entryBase.endsWith(".sav") ? MAX_SAV_BYTES
+                        : entryBase.endsWith(".png") ? MAX_SAV_BYTES
+                        : MAX_STATE_BYTES;
+                if (entry.getSize() > cap
+                        || (entry.getSize() > 0
+                                && total + entry.getSize() > MAX_BACKUP_TOTAL_BYTES))
+                    throw new IOException("el respaldo es demasiado grande (sin respaldo válido)");
+                if (applied == 0 && !backupEntries(rom).isEmpty()) {
+                    File backupsDir = new File(getFilesDir(), "backups");
+                    backupsDir.mkdirs();
+                    File pre = new File(backupsDir,
+                            base + "-antes-" + timestamp() + ".zip");
+                    try (OutputStream os = new FileOutputStream(pre)) {
+                        writeBackupZip(rom, os);
+                    }
+                    preBackupName = pre.getName();
+                }
+                long n = copyCapped(zin, dest, cap, 1);
+                total += n;
+                applied++;
+                if (total > MAX_BACKUP_TOTAL_BYTES)
+                    throw new IOException("el respaldo es demasiado grande (sin respaldo válido)");
+                if (entryBase.equals(base + ".png")) coverCache.evictAll();
+            }
+        } catch (Exception e) {
+            if (preBackupName != null && applied > 0)
+                throw new IOException("importación incompleta; tu respaldo previo"
+                        + " quedó en backups/" + preBackupName);
+            throw e;
+        }
+        if (applied == 0)
+            throw new IOException("el ZIP no trae .sav, estados ni portada de"
+                    + " este juego (sin respaldo)");
+        return "Respaldo importado (" + applied
+                + (applied == 1 ? " archivo" : " archivos") + ")"
+                + (preBackupName != null
+                        ? " · respaldo previo: backups/" + preBackupName : "");
+    }
+
+    /** Importa archivos de sistema con nombre exacto a files/system. */
+    private String importSystemFiles(List<Uri> uris) throws Exception {
+        List<String> imported = new ArrayList<>();
+        List<String> rejected = new ArrayList<>();
+        for (Uri uri : uris) {
+            String name = displayName(uri, "");
+            String canonical = systemFileNameOf(name);
+            if (canonical == null) {
+                rejected.add(name.isEmpty() ? "(sin nombre)" : name);
+                continue;
+            }
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("no se pudo abrir " + name);
+                copyCapped(in, new File(systemDir, canonical),
+                        systemFileCap(canonical), 1);
+            }
+            imported.add(canonical);
+        }
+        if (imported.isEmpty())
+            throw new IOException("ningún archivo coincide con los nombres de"
+                    + " sistema: " + String.join(", ", SYSTEM_FILES)
+                    + " (sin archivos de sistema)");
+        return "Sistema importado: " + String.join(", ", imported)
+                + (rejected.isEmpty() ? ""
+                        : " · rechazados por nombre: "
+                                + String.join(", ", rejected));
     }
 
     private String baseName(String path) {
@@ -923,18 +1977,20 @@ public class MainActivity extends Activity {
 
     private File destFile(String name) {
         String clean = baseName(name).replaceAll("[^A-Za-z0-9._-]", "_");
-        if (!clean.toLowerCase().endsWith(".nds")) clean += ".nds";
+        if (!isRomName(clean)) clean += ".nds";
         return new File(romsDir, clean);
     }
 
-    // Dentro de un mismo .zip/.rar, dos ROMs con el mismo nombre ya no se
-    // pisan entre sí: la segunda entra como «nombre (2).nds».
+    // Dentro de un mismo archivo comprimido, dos ROMs con el mismo nombre ya
+    // no se pisan entre sí: la segunda entra como «nombre_(2).nds» (conserva
+    // su extensión .nds/.dsi/.ids).
     private File destFileUnique(String name, java.util.Set<String> usedNames) {
         File out = destFile(name);
         if (usedNames.add(out.getName().toLowerCase(Locale.ROOT))) return out;
         String base = baseNameOf(out);
+        String ext = romExtOf(out.getName());
         for (int i = 2; ; i++) {
-            File cand = new File(romsDir, base + "_(" + i + ").nds");
+            File cand = new File(romsDir, base + "_(" + i + ")" + ext);
             if (usedNames.add(cand.getName().toLowerCase(Locale.ROOT))) return cand;
         }
     }
@@ -965,7 +2021,7 @@ public class MainActivity extends Activity {
         }
         if (total < minBytes) {
             tmp.delete();
-            throw new IOException("la .nds está vacía o dañada (sin .nds válida)");
+            throw new IOException("el archivo está vacío o dañado");
         }
         if (!tmp.renameTo(out)) {
             tmp.delete();
