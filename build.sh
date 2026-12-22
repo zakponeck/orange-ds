@@ -31,6 +31,272 @@ if '__ANDROID__' not in s:
     s = s.replace('#if defined(__GLIBC__)', '#if defined(__ANDROID__) || defined(__GLIBC__)', 1)
     open(p, 'w').write(s)
 PY
+
+# Orange DS v2.4: sala multijugador en el núcleo (filtro por código/
+# contraseña, relay del anfitrión e invitado unicast internet/VPN).
+# Se aplica sobre la copia local del núcleo; el repo no versiona core/.
+python3 - <<'PY'
+import re
+p = 'core/src/libretro/platform.cpp'; s = open(p).read()
+if 'ORANGE_DS_MP_ROOM' not in s:
+    if '#include <cstdlib>' not in s:
+        s = s.replace('#include <cstring>', '#include <cstring>\n#include <cstdlib>\n#include <ctime>', 1)
+    s = s.replace('socket_t MPSocket;', 'socket_t MPSocket = (socket_t)-1;', 1)
+    new_mp = '''
+   // ---- Orange DS: sala multijugador con código/contraseña ----
+   // Modo 0: NiFi legacy broadcast (compatible melonDS).
+   // Modo 1: sala LAN broadcast filtrada por hash sala+contraseña.
+   // Modo 2: anfitrión/relay: broadcast LAN + unicast a invitados
+   //         internet/VPN aprendidos; reenvía entre ellos (relay gratis
+   //         en el teléfono anfitrión, sin servidor central).
+   // Modo 3: invitado unicast al anfitrión (IP pública con puerto UDP
+   //         7064 reenviado, o IP VPN tipo Tailscale).
+   static int mpMode = 0;
+   static u32 mpRoomHash = 0;
+   static u32 mpPassHash = 0;
+   static struct sockaddr_in mpPeer;
+   static bool mpPeerValid = false;
+   static char mpCfg[192] = "";
+   struct MpKnown { struct sockaddr_in addr; long last; bool relay; bool used; };
+   static MpKnown mpKnown[16];
+
+   static bool mpIsRelayAddr(const struct sockaddr_in& a)
+   {
+      u32 ip = ntohl(a.sin_addr.s_addr);
+      u32 o1 = ip >> 24, o2 = (ip >> 16) & 0xFF;
+      if (o1 == 10 || o1 == 127) return false;
+      if (o1 == 172 && o2 >= 16 && o2 <= 31) return false;
+      if (o1 == 192 && o2 == 168) return false;
+      if (o1 == 169 && o2 == 254) return false;
+      return true; // pública o CGNAT/VPN 100.64/10: necesita unicast
+   }
+   static void mpRemember(const struct sockaddr_in& a, bool forceRelay)
+   {
+      long now = (long)time(NULL);
+      int slot = -1; long oldest = now + 1;
+      for (int i = 0; i < 16; i++)
+      {
+         if (mpKnown[i].used
+             && mpKnown[i].addr.sin_addr.s_addr == a.sin_addr.s_addr
+             && mpKnown[i].addr.sin_port == a.sin_port)
+         {
+            mpKnown[i].last = now;
+            if (forceRelay) mpKnown[i].relay = true;
+            return;
+         }
+         if (!mpKnown[i].used) { slot = i; break; }
+         if (mpKnown[i].last < oldest) { oldest = mpKnown[i].last; slot = i; }
+      }
+      if (slot < 0) slot = 0;
+      mpKnown[slot].addr = a;
+      mpKnown[slot].last = now;
+      mpKnown[slot].relay = forceRelay || mpIsRelayAddr(a);
+      mpKnown[slot].used = true;
+   }
+   static void mpRefreshConfig()
+   {
+      const char* room = getenv("ORANGE_DS_MP_ROOM");
+      const char* pass = getenv("ORANGE_DS_MP_PASS");
+      const char* mode = getenv("ORANGE_DS_MP_MODE");
+      const char* peer = getenv("ORANGE_DS_MP_PEER");
+      char cfg[192];
+      snprintf(cfg, sizeof(cfg), "%s|%s|%s|%s",
+               room ? room : "", pass ? pass : "",
+               mode ? mode : "0", peer ? peer : "");
+      if (!strcmp(cfg, mpCfg)) return;
+      strncpy(mpCfg, cfg, sizeof(mpCfg) - 1);
+      mpCfg[sizeof(mpCfg) - 1] = 0;
+      mpMode = mode ? atoi(mode) : 0;
+      if (mpMode < 0 || mpMode > 3) mpMode = 0;
+      mpRoomHash = room ? (u32)strtoul(room, NULL, 16) : 0;
+      mpPassHash = pass ? (u32)strtoul(pass, NULL, 16) : 0;
+      memset(mpKnown, 0, sizeof(mpKnown));
+      memset(&mpPeer, 0, sizeof(mpPeer));
+      mpPeerValid = false;
+      if (peer && peer[0])
+      {
+         mpPeer.sin_family = AF_INET;
+         mpPeer.sin_port = htons(7064);
+         if (inet_pton(AF_INET, peer, &mpPeer.sin_addr) == 1)
+         {
+            mpPeerValid = true;
+            mpRemember(mpPeer, true);
+         }
+      }
+   }
+   static void mpSendRaw(const u8* buf, int len, const struct sockaddr_in& dst)
+   {
+      if (MPSocket < 0) return;
+      sendto(MPSocket, (const char*)buf, len, 0,
+             (const sockaddr_t*)&dst, sizeof(dst));
+   }
+   static struct sockaddr_in mpBroadcastAddr()
+   {
+      struct sockaddr_in a;
+      memset(&a, 0, sizeof(a));
+      a.sin_family = AF_INET;
+      a.sin_port = htons(7064);
+      a.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+      return a;
+   }
+
+   bool MP_Init()
+   {
+      int opt_true = 1;
+      mpRefreshConfig();
+      if (MPSocket >= 0) return true;
+      MPSocket = socket(AF_INET, SOCK_DGRAM, 0);
+      if (MPSocket < 0) return false;
+      if (setsockopt(MPSocket, SOL_SOCKET, SO_REUSEADDR,
+                     (const char*)&opt_true, sizeof(int)) < 0)
+      {
+         closesocket(MPSocket); MPSocket = INVALID_SOCKET; return false;
+      }
+      struct sockaddr_in saddr;
+      memset(&saddr, 0, sizeof(saddr));
+      saddr.sin_family = AF_INET;
+      saddr.sin_addr.s_addr = htonl(INADDR_ANY);
+      saddr.sin_port = htons(7064);
+      if (bind_socket(MPSocket, (sockaddr_t*)&saddr, sizeof(saddr)) < 0)
+      {
+         closesocket(MPSocket); MPSocket = INVALID_SOCKET; return false;
+      }
+      if (setsockopt(MPSocket, SOL_SOCKET, SO_BROADCAST,
+                     (const char*)&opt_true, sizeof(int)) < 0)
+      {
+         closesocket(MPSocket); MPSocket = INVALID_SOCKET; return false;
+      }
+      int rcvbuf = 262144;
+      setsockopt(MPSocket, SOL_SOCKET, SO_RCVBUF,
+                 (const char*)&rcvbuf, sizeof(rcvbuf));
+      MPSendAddr.sa_family = AF_INET;
+      *(u32*)&MPSendAddr.sa_data[2] = htonl(INADDR_BROADCAST);
+      *(u16*)&MPSendAddr.sa_data[0] = htons(7064);
+      return true;
+   }
+
+   void MP_DeInit()
+   {
+      if (MPSocket >= 0) closesocket(MPSocket);
+      MPSocket = INVALID_SOCKET;
+      memset(mpKnown, 0, sizeof(mpKnown));
+   }
+
+   int MP_SendPacket(u8* data, int len)
+   {
+      if (MPSocket < 0) return 0;
+      mpRefreshConfig();
+      int header = mpMode > 0 ? 16 : 8;
+      if (len > 2048 - header) return 0;
+      *(u32*)&PacketBuffer[0] = htonl(0x4946494E); // NIFI
+      PacketBuffer[4] = mpMode > 0 ? 2 : NIFI_VER;
+      PacketBuffer[5] = 0; // bit0: paquete reenviado por relay
+      *(u16*)&PacketBuffer[6] = htons((u16)len);
+      if (header == 16)
+      {
+         *(u32*)&PacketBuffer[8] = htonl(mpRoomHash);
+         *(u32*)&PacketBuffer[12] = htonl(mpPassHash);
+      }
+      memcpy(&PacketBuffer[header], data, len);
+      int total = len + header;
+      long now = (long)time(NULL);
+      if (mpMode == 3 && mpPeerValid)
+      {
+         mpSendRaw(PacketBuffer, total, mpPeer);
+      }
+      else
+      {
+         mpSendRaw(PacketBuffer, total, mpBroadcastAddr());
+         if (mpMode == 2)
+         {
+            for (int i = 0; i < 16; i++)
+            {
+               if (!mpKnown[i].used || !mpKnown[i].relay) continue;
+               if (now - mpKnown[i].last > 60) { mpKnown[i].used = false; continue; }
+               mpSendRaw(PacketBuffer, total, mpKnown[i].addr);
+            }
+         }
+      }
+      return len;
+   }
+
+   int MP_RecvPacket(u8* data, bool block)
+   {
+      if (MPSocket < 0) return 0;
+      mpRefreshConfig();
+      for (int attempt = 0; attempt < 32; attempt++)
+      {
+         fd_set fd;
+         struct timeval tv;
+         FD_ZERO(&fd);
+         FD_SET(MPSocket, &fd);
+         tv.tv_sec = 0;
+         tv.tv_usec = block ? 5000 : 0;
+         if (select(MPSocket + 1, &fd, 0, 0, &tv) <= 0) return 0;
+         struct sockaddr_in fromAddr;
+         socklen_t fromLen = sizeof(fromAddr);
+         int rlen = recvfrom(MPSocket, (char*)PacketBuffer, 2048, 0,
+                             (sockaddr_t*)&fromAddr, &fromLen);
+         if (rlen < 8 + 24) continue;
+         if (ntohl(*(u32*)&PacketBuffer[0]) != 0x4946494E) continue;
+         int header;
+         if (mpMode == 0)
+         {
+            if (PacketBuffer[4] != NIFI_VER) continue;
+            header = 8;
+         }
+         else
+         {
+            if (PacketBuffer[4] != 2 || rlen < 16 + 24) continue;
+            if (ntohl(*(u32*)&PacketBuffer[8]) != mpRoomHash) continue;
+            if (ntohl(*(u32*)&PacketBuffer[12]) != mpPassHash) continue;
+            // El anfitrión descarta su propio relay que vuelve por
+            // broadcast; los demás sí lo aceptan (es el paquete del
+            // invitado internet llegando a la LAN).
+            if (mpMode == 2 && (PacketBuffer[5] & 1)) continue;
+            header = 16;
+         }
+         int plen = rlen - header;
+         if (ntohs(*(u16*)&PacketBuffer[6]) != plen) continue;
+         mpRemember(fromAddr, false);
+         if (mpMode == 3)
+         {
+            // Responder al endpoint real del anfitrión (NAT incluido).
+            mpPeer = fromAddr;
+            mpPeerValid = true;
+         }
+         if (mpMode == 2 && !(PacketBuffer[5] & 1))
+         {
+            // Relay: copia marcada para no crear bucles. Si vino de
+            // internet/VPN también va a la LAN por broadcast; si vino
+            // de la LAN, la LAN ya lo recibió y solo va a internet.
+            PacketBuffer[5] |= 1;
+            bool fromRelay = mpIsRelayAddr(fromAddr);
+            if (fromRelay)
+               mpSendRaw(PacketBuffer, rlen, mpBroadcastAddr());
+            long now = (long)time(NULL);
+            for (int i = 0; i < 16; i++)
+            {
+               if (!mpKnown[i].used || !mpKnown[i].relay) continue;
+               if (now - mpKnown[i].last > 60) { mpKnown[i].used = false; continue; }
+               if (mpKnown[i].addr.sin_addr.s_addr == fromAddr.sin_addr.s_addr
+                   && mpKnown[i].addr.sin_port == fromAddr.sin_port) continue;
+               mpSendRaw(PacketBuffer, rlen, mpKnown[i].addr);
+            }
+            PacketBuffer[5] &= ~1;
+         }
+         memcpy(data, &PacketBuffer[header], plen);
+         return plen;
+      }
+      return 0;
+   }
+
+'''
+    s2 = re.sub(r'   bool MP_Init\(\).*?(?=   bool LAN_Init\(\))',
+                lambda m: new_mp, s, count=1, flags=re.S)
+    assert s2 != s, 'MP section not found'
+    open(p, 'w').write(s2)
+PY
 (cd core && "$ANDROID_NDK_HOME/ndk-build" -j"$(nproc)" APP_ABI=arm64-v8a \
   APP_PLATFORM=android-26 APP_OPTIM=release)
 mkdir -p "$WORK/apk/lib/arm64-v8a"

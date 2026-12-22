@@ -42,4 +42,11 @@ public final class Native {
      * El núcleo lo ejecuta al instante; hay que reaplicarlo cada frame.
      */
     public static native boolean cheatSet(int index, boolean enabled, String code);
+    /**
+     * Sala multijugador Orange DS. mode: 0 legacy broadcast, 1 sala LAN,
+     * 2 anfitrión/relay, 3 invitado unicast a peerIp. Hashes hex de 8
+     * dígitos; el núcleo filtra paquetes NiFi de otra sala/contraseña.
+     */
+    public static native void setMultiplayerRoom(String roomHash, String passHash,
+                                                 int mode, String peerIp);
 }

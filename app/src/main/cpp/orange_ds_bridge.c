@@ -750,3 +750,25 @@ Java_com_zakponeck_orangeds_Native_cheatSet(JNIEnv* env, jclass clazz,
     (*env)->ReleaseStringUTFChars(env, code, src);
     return valid ? JNI_TRUE : JNI_FALSE;
 }
+
+
+// Sala multijugador: el núcleo melonDS lee estas variables en MP_Init y
+// al enviar/recibir, así la sala puede fijarse antes de entrar al modo
+// multijugador del juego sin reiniciar la partida.
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_setMultiplayerRoom(JNIEnv* env, jclass clazz,
+        jstring roomHash, jstring passHash, jint mode, jstring peerIp) {
+    (void)clazz;
+    const char* room = roomHash ? (*env)->GetStringUTFChars(env, roomHash, NULL) : NULL;
+    const char* pass = passHash ? (*env)->GetStringUTFChars(env, passHash, NULL) : NULL;
+    const char* peer = peerIp ? (*env)->GetStringUTFChars(env, peerIp, NULL) : NULL;
+    char modeBuf[16];
+    snprintf(modeBuf, sizeof(modeBuf), "%d", (int)mode);
+    setenv("ORANGE_DS_MP_ROOM", room ? room : "", 1);
+    setenv("ORANGE_DS_MP_PASS", pass ? pass : "", 1);
+    setenv("ORANGE_DS_MP_MODE", modeBuf, 1);
+    setenv("ORANGE_DS_MP_PEER", peer ? peer : "", 1);
+    if (room) (*env)->ReleaseStringUTFChars(env, roomHash, room);
+    if (pass) (*env)->ReleaseStringUTFChars(env, passHash, pass);
+    if (peer) (*env)->ReleaseStringUTFChars(env, peerIp, peer);
+}

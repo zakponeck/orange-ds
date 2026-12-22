@@ -1,7 +1,7 @@
 # Orange DS
 
 Emulador de Nintendo DS/DSi para el realme C75 de Brandon, estilo Orange GBA.
-La **v2.3** corrige el sonido (foco de audio, ruta altavoz/auriculares/Bluetooth, reanudar/recrear la pista si el sistema la pausa, audio a 0.5x/2x con tono cambiado y silencio claro a 4x/8x) y el tamaño de pantallas (base horizontal lado a lado que llena el ancho, pellizco y botón hasta 400%, presets doble/lado a lado/grande+pequeña/solo una, guardado por juego y orientación), con la misma firma e instalación encima. La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
+La **v2.4** agrega multijugador con código de sala y contraseña: mismo Wi-Fi sin escribir IP (descubrimiento UDP 47631, jugadores/ping/errores) e internet/VPN con el anfitrión como relay gratis entre invitados y LAN (invitado por IP pública con UDP 7064/47631 reenviados o IP VPN tipo Tailscale); los paquetes NiFi del núcleo se filtran por hash de sala/contraseña. La **v2.3** corrige el sonido (foco de audio, ruta altavoz/auriculares/Bluetooth, reanudar/recrear la pista si el sistema la pausa, audio a 0.5x/2x con tono cambiado y silencio claro a 4x/8x) y el tamaño de pantallas (base horizontal lado a lado que llena el ancho, pellizco y botón hasta 400%, presets doble/lado a lado/grande+pequeña/solo una, guardado por juego y orientación), con la misma firma e instalación encima. La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
 instalación encima: MP4 de 10 s (video H.264 sin audio), pantalla
 externa/TV por Presentation API (superior o ambas), escalado de
 presentación 1x/2x/3x, protección por calor/batería con temperatura en
@@ -43,8 +43,9 @@ RetroAchievements (perfil/recientes por API oficial) y editor hex de
   ruido de soplido/ruido blanco que acepta el núcleo. No envía la voz al juego.
 - **DSi**: modo DSi y SD virtual si Brandon importa sus propios archivos de
   sistema. Sin ellos avisa cuáles faltan y arranca esa sesión como DS.
-- **Wi-Fi local** del núcleo para multijugador en la misma red cuando el juego
-  lo negocia. No es Nintendo WFC ni juego en línea por internet.
+- **Multijugador con código de sala**: crear/unirse en el mismo Wi-Fi sin IP,
+  contraseña opcional, jugadores/ping/errores; internet/VPN por IP del
+  anfitrión, que actúa de relay. No es Nintendo WFC oficial.
 - **Slot GBA**: asignar un `.gba` (suelto o dentro de ZIP/RAR/7z) como cartucho
   de la ranura 2 para juegos DS compatibles.
 - **Capturas**: PNG en `Imágenes/Orange DS`, GIF animado de unos 5 segundos
@@ -63,10 +64,13 @@ RetroAchievements (perfil/recientes por API oficial) y editor hex de
   OpenGL/resolución interna porque el puente libretro propio no implementa
   hardware rendering. El escalado 1x/2x/3x y filtros LCD/CRT son de presentación.
 - RetroAchievements no desbloquea logros en juego: el núcleo no trae rcheevos.
-- Wi-Fi online/WFC no va: NiFi local sí; melonAP necesita libslirp/pcap no compilado.
+- Nintendo WFC oficial no va: la sala Orange DS es entre teléfonos con el
+  mismo juego; internet necesita VPN o reenvío UDP en el router del
+  anfitrión (CGNAT sin VPN puede bloquearlo). melonAP/libslirp no va.
 - DSi necesita archivos de sistema propios del usuario y este núcleo no
   soporta estados guardados/rebobinar en DSi.
-- Wi-Fi es local, depende de la red y del juego; no revive Nintendo WFC.
+- El multijugador depende de la red, del juego y de que ambos entren al
+  modo multijugador dentro del juego; no revive Nintendo WFC.
 - El micrófono detecta soplido y dispara ruido generado; el núcleo no recibe
   voz real.
 - Rebobinar guarda estados comprimidos cada 2 segundos y puede causar un

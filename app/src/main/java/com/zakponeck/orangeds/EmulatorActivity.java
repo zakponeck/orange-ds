@@ -38,11 +38,14 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.MediaStore;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -78,7 +81,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -247,8 +250,9 @@ public class EmulatorActivity extends Activity {
     private Thread micThread;
     private AudioRecord micRecord;
 
-    // WiFi local
+    // WiFi local / sala multijugador
     private WifiManager.MulticastLock multicastLock;
+    private MultiplayerRoom multiplayerRoom;
 
     // GIF 5 s
     private volatile boolean gifRecording = false;
@@ -284,6 +288,7 @@ public class EmulatorActivity extends Activity {
         romName = new File(romExtra).getName();
         gamePrefix = "game_" + romName + "_";
         loadPrefs();
+        multiplayerRoom = new MultiplayerRoom(romName);
         loadScreenLayout();
         for (Bitmap b : bitmaps) { b.setHasAlpha(false); b.eraseColor(Color.rgb(16, 10, 6)); }
 
@@ -2082,15 +2087,183 @@ public class EmulatorActivity extends Activity {
     }
     private void onlineInfoDialog() {
         new AlertDialog.Builder(this)
-                .setTitle("🌐 Wi-Fi / online")
-                .setMessage("Sí: multijugador local NiFi por UDP broadcast en la misma red "
-                        + "(puerto 7064) si activas Wi-Fi local.\n\n"
-                        + "No: Nintendo WFC ni online por internet. El punto de acceso "
-                        + "melonAP de melonDS necesita libslirp/pcap, que esta ruta "
-                        + "libretro Android no compila; sin eso no hay DHCP/DNS/IP "
-                        + "para servicios compatibles. No se finge online.")
+                .setTitle("🌐 Multijugador / online")
+                .setMessage("Sí: sala con código y contraseña en el mismo Wi-Fi, "
+                        + "sin escribir IP. El juego usa NiFi UDP " + MultiplayerRoom.GAME_PORT
+                        + " filtrado por sala.\n\n"
+                        + "Sí, por internet/VPN: el invitado entra con la IP pública "
+                        + "o VPN (Tailscale) del anfitrión y el anfitrión actúa de "
+                        + "relay gratis entre invitados y su Wi-Fi. Sin VPN, el router "
+                        + "del anfitrión debe reenviar UDP " + MultiplayerRoom.GAME_PORT
+                        + " y " + MultiplayerRoom.CONTROL_PORT + ".\n\n"
+                        + "No: Nintendo WFC oficial ni servidores de Nintendo; eso ya "
+                        + "no existe y melonAP/libslirp no va en esta ruta. La sala es "
+                        + "entre teléfonos Orange DS con el mismo juego/modo del juego.")
                 .setPositiveButton("Entendido", null)
                 .show();
+    }
+
+    private EditText roomField(LinearLayout box, String label, String value,
+                               boolean password) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(Color.rgb(255, 190, 120));
+        t.setTextSize(13);
+        t.setPadding(dp(4), dp(10), dp(4), dp(2));
+        box.addView(t);
+        EditText e = new EditText(this);
+        e.setText(value == null ? "" : value);
+        e.setTextColor(Color.WHITE);
+        e.setHintTextColor(Color.rgb(170, 150, 130));
+        e.setTextSize(16);
+        e.setSingleLine(true);
+        e.setMinHeight(dp(52));
+        e.setPadding(dp(12), dp(8), dp(12), dp(8));
+        if (password)
+            e.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(43, 30, 20));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.argb(120, 255, 150, 40));
+        e.setBackground(bg);
+        box.addView(e);
+        return e;
+    }
+
+    private void multiplayerDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        TextView intro = new TextView(this);
+        intro.setText("Mismo Wi-Fi: uno crea la sala y el otro se une con el código, "
+                + "sin IP. Internet/VPN: el invitado pone la IP pública o VPN "
+                + "del anfitrión. Luego entren al multijugador dentro del juego.");
+        intro.setTextColor(Color.rgb(220, 200, 180));
+        intro.setTextSize(14);
+        intro.setLineSpacing(0, 1.2f);
+        box.addView(intro);
+        String savedCode = prefs.getString("mp_code", "");
+        if (savedCode == null || savedCode.isEmpty())
+            savedCode = MultiplayerRoom.generateCode();
+        EditText name = roomField(box, "Tu nombre",
+                prefs.getString("mp_name", "Brandon"), false);
+        EditText code = roomField(box, "Código de sala", savedCode, false);
+        code.setHint("ODS-XXXXXX");
+        EditText pass = roomField(box, "Contraseña (opcional, igual en ambos)", "", true);
+        EditText peer = roomField(box, "IP del anfitrión / invitado (solo internet/VPN)",
+                prefs.getString("mp_peer", ""), false);
+        peer.setHint("Ej. 100.64.1.2 (Tailscale) o IP pública");
+        TextView status = new TextView(this);
+        status.setTextColor(Color.rgb(180, 255, 180));
+        status.setTextSize(14);
+        status.setLineSpacing(0, 1.2f);
+        status.setPadding(dp(4), dp(12), dp(4), dp(4));
+        status.setText(multiplayerRoom.statusText());
+        Handler handler = new Handler(Looper.getMainLooper());
+        Runnable ticker = new Runnable() {
+            @Override public void run() {
+                status.setText(multiplayerRoom.statusText());
+                handler.postDelayed(this, 1000);
+            }
+        };
+        multiplayerRoom.setListener(() ->
+                runOnUiThread(() -> status.setText(multiplayerRoom.statusText())));
+        Button newCode = settingsBtn(box, v -> code.setText(MultiplayerRoom.generateCode()));
+        newCode.setText("🎲 Generar código nuevo");
+        Button hostLan = settingsBtn(box, v -> startRoom(
+                MultiplayerRoom.Role.HOST_LAN, name, code, pass, peer, status));
+        hostLan.setText("👑 Crear sala en este Wi-Fi");
+        Button guestLan = settingsBtn(box, v -> startRoom(
+                MultiplayerRoom.Role.GUEST_LAN, name, code, pass, peer, status));
+        guestLan.setText("🎮 Unirme en este Wi-Fi con el código");
+        Button hostNet = settingsBtn(box, v -> startRoom(
+                MultiplayerRoom.Role.HOST_NET, name, code, pass, peer, status));
+        hostNet.setText("🌐 Crear sala internet/VPN (yo soy relay)");
+        Button guestNet = settingsBtn(box, v -> startRoom(
+                MultiplayerRoom.Role.GUEST_NET, name, code, pass, peer, status));
+        guestNet.setText("🌐 Unirme por IP internet/VPN");
+        Button leave = settingsBtn(box, v -> {
+            stopRoom();
+            status.setText(multiplayerRoom.statusText());
+        });
+        leave.setText("🚪 Salir de la sala");
+        box.addView(status);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("👥 Multijugador con código de sala")
+                .setView(scroll)
+                .setPositiveButton("Seguir jugando", null)
+                .create();
+        dialog.setOnDismissListener(d -> {
+            handler.removeCallbacks(ticker);
+            multiplayerRoom.setListener(null);
+        });
+        dialog.show();
+        handler.post(ticker);
+    }
+
+    private void startRoom(MultiplayerRoom.Role role, EditText name, EditText code,
+                           EditText pass, EditText peer, TextView status) {
+        String roomCode = MultiplayerRoom.normalizeCode(code.getText().toString());
+        String password = pass.getText().toString();
+        String peerText = peer.getText().toString().trim();
+        String player = name.getText().toString().trim();
+        if (!MultiplayerRoom.validCode(roomCode)) {
+            status.setText("⚠ Código inválido: usa ODS-XXXXXX.");
+            return;
+        }
+        if (role == MultiplayerRoom.Role.GUEST_NET && peerText.isEmpty()) {
+            status.setText("⚠ Pon la IP pública o VPN del anfitrión.");
+            return;
+        }
+        code.setText(roomCode);
+        status.setText("Preparando sala " + roomCode + "…");
+        new Thread(() -> {
+            String peerIp = "";
+            if (!peerText.isEmpty()
+                    && (role == MultiplayerRoom.Role.GUEST_NET
+                    || role == MultiplayerRoom.Role.HOST_NET)) {
+                try {
+                    peerIp = java.net.InetAddress.getByName(peerText).getHostAddress();
+                } catch (Exception e) {
+                    runOnUiThread(() -> status.setText(
+                            "⚠ IP/host no válido: " + peerText));
+                    return;
+                }
+            }
+            final String resolvedPeer = peerIp;
+            runOnUiThread(() -> {
+                String err = multiplayerRoom.start(role, roomCode, password,
+                        peerText, player);
+                if (err != null) {
+                    status.setText("⚠ " + err);
+                    return;
+                }
+                int nativeMode = role == MultiplayerRoom.Role.GUEST_LAN ? 1
+                        : role == MultiplayerRoom.Role.GUEST_NET ? 3 : 2;
+                Native.setMultiplayerRoom(
+                        MultiplayerRoom.roomHashHex(roomCode),
+                        MultiplayerRoom.passHashHex(roomCode, password),
+                        nativeMode, resolvedPeer);
+                wifiLocal = true;
+                prefs.edit().putBoolean(gamePrefix + "wifi_local", true)
+                        .putString("mp_code", roomCode)
+                        .putString("mp_name", player.isEmpty() ? "Brandon" : player)
+                        .putString("mp_peer", peerText)
+                        .apply();
+                applyWifiLock();
+                status.setText(multiplayerRoom.statusText());
+                toast("Sala " + roomCode + ": ahora entra al multijugador dentro del juego");
+            });
+        }, "orange-ds-room-start").start();
+    }
+
+    private void stopRoom() {
+        if (multiplayerRoom != null) multiplayerRoom.stop();
+        try { Native.setMultiplayerRoom("", "", 0, ""); } catch (Exception ignored) {}
+        toast("Saliste de la sala multijugador");
     }
 
     // Codificador GIF89a propio: paleta uniforme 3-3-2 + LZW.
@@ -2259,6 +2432,7 @@ public class EmulatorActivity extends Activity {
     }
 
     private void startEmu() {
+        try { Native.setMultiplayerRoom("", "", 0, ""); } catch (Exception ignored) {}
         String libDir = getApplicationInfo().nativeLibraryDir;
         File sys = new File(getFilesDir(), "system"); sys.mkdirs();
         File sav = new File(getFilesDir(), "saves"); sav.mkdirs();
@@ -2999,6 +3173,7 @@ public class EmulatorActivity extends Activity {
         Button languageBtn = settingsBtn(box, null);
         Button macBtn = settingsBtn(box, null);
         Button wifiBtn = settingsBtn(box, null);
+        Button roomBtn = settingsBtn(box, v -> multiplayerDialog());
         Button onlineBtn = settingsBtn(box, v -> onlineInfoDialog());
         Button gbaBtn = settingsBtn(box, null);
 
@@ -3014,7 +3189,7 @@ public class EmulatorActivity extends Activity {
         gifBtn.setText("🎞 Grabar GIF de 5 s");
         mp4Btn.setText("🎬 Grabar MP4 de 10 s (video, sin audio)");
         notesBtn.setText("📝 Notas y guía offline");
-        onlineBtn.setText("🌐 Wi-Fi / online: qué sí y qué no");
+        onlineBtn.setText("🌐 Multijugador / online: qué sí y qué no");
         coverBtn.setText("🖼 Usar esta pantalla como portada");
         macroRunBtn.setText("▶ Ejecutar macro (botón M▶)");
         macroEditBtn.setText("✏ Editar macro…");
@@ -3095,6 +3270,9 @@ public class EmulatorActivity extends Activity {
             languageBtn.setText("Idioma de la consola: " + LANGUAGE_NAMES[language]);
             macBtn.setText("MAC aleatoria (WiFi): " + onOff(randomMac));
             wifiBtn.setText("WiFi local (multijugador en tu red): " + onOff(wifiLocal));
+            roomBtn.setText(multiplayerRoom != null && multiplayerRoom.isActive()
+                    ? "👥 Sala activa " + multiplayerRoom.code() + " (jugadores/ping…)"
+                    : "👥 Multijugador con código de sala…");
             gbaBtn.setText(gbaPath.isEmpty()
                     ? "Slot 2 GBA: ninguno (se elige desde la biblioteca)"
                     : "Slot 2 GBA: " + (gbaName.isEmpty()
@@ -3353,8 +3531,8 @@ public class EmulatorActivity extends Activity {
             applyWifiLock();
             refresh.run();
             if (wifiLocal)
-                toast("WiFi local: mismo WiFi que el otro jugador; "
-                        + "no es Nintendo WFC ni internet");
+                toast("WiFi local activado. Para código/contraseña usa "
+                        + "Multijugador con código de sala");
         });
         gbaBtn.setOnClickListener(v -> {
             if (!gbaPath.isEmpty()) {
@@ -3703,6 +3881,8 @@ public class EmulatorActivity extends Activity {
             }
         }
         stopTvPresentation();
+        if (multiplayerRoom != null) multiplayerRoom.stop();
+        try { Native.setMultiplayerRoom("", "", 0, ""); } catch (Exception ignored) {}
         persistPlaytime();
         if (multicastLock != null && multicastLock.isHeld()) {
             try { multicastLock.release(); } catch (Exception ignored) {}
