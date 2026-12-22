@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Orange DS — compila núcleo melonDS libretro (GPL-3.0, JIT arm64)
-# + puente propio + APK firmado. Solo arm64-v8a: el JIT de melonDS es de 64 bits.
+# Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
+# + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
+# con intérprete (melonDS no tiene JIT de 32 bits).
 # Requiere: JDK 17 (JAVA_HOME), Android NDK (ANDROID_NDK_HOME), SDK 35 (ANDROID_HOME).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -297,23 +298,36 @@ if 'ORANGE_DS_MP_ROOM' not in s:
     assert s2 != s, 'MP section not found'
     open(p, 'w').write(s2)
 PY
-(cd core && "$ANDROID_NDK_HOME/ndk-build" -j"$(nproc)" APP_ABI=arm64-v8a \
-  APP_PLATFORM=android-26 APP_OPTIM=release)
-mkdir -p "$WORK/apk/lib/arm64-v8a"
-cp core/libs/arm64-v8a/libretro.so "$WORK/apk/lib/arm64-v8a/libmelonds.so"
-"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
-  --strip-unneeded "$WORK/apk/lib/arm64-v8a/libmelonds.so" || true
-
-echo "=== Puente Orange DS arm64-v8a ==="
-"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" \
-  --target=aarch64-linux-android26 -O3 -DNDEBUG -fPIC -shared \
-  -march=armv8-a+simd -ffunction-sections -fdata-sections \
-  -Wl,--gc-sections \
-  -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
-  app/src/main/cpp/orange_ds_bridge.c \
-  -o "$WORK/apk/lib/arm64-v8a/liborangeds.so" -ldl -llog -ljnigraphics
-"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
-  --strip-unneeded "$WORK/apk/lib/arm64-v8a/liborangeds.so" || true
+# v2.7 universal: 4 arquitecturas en un solo APK (sin splits que
+# Brandon tenga que elegir). JIT solo 64 bits; 32 bits intérprete.
+ABIS="${ORANGE_DS_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"
+rm -rf "$WORK/apk/lib"
+for ABI in $ABIS; do
+  echo "=== Núcleo melonDS $ABI ==="
+  (cd core && "$ANDROID_NDK_HOME/ndk-build" -j"$(nproc)" APP_ABI="$ABI" \
+    APP_PLATFORM=android-26 APP_OPTIM=release)
+  mkdir -p "$WORK/apk/lib/$ABI"
+  cp "core/libs/$ABI/libretro.so" "$WORK/apk/lib/$ABI/libmelonds.so"
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+    --strip-unneeded "$WORK/apk/lib/$ABI/libmelonds.so" || true
+  case "$ABI" in
+    arm64-v8a)   TARGET=aarch64-linux-android26; ARCHFLAGS="-march=armv8-a+simd" ;;
+    armeabi-v7a) TARGET=armv7a-linux-androideabi26; ARCHFLAGS="-march=armv7-a -mfpu=neon -mfloat-abi=softfp" ;;
+    x86_64)      TARGET=x86_64-linux-android26; ARCHFLAGS="-march=x86-64" ;;
+    x86)         TARGET=i686-linux-android26; ARCHFLAGS="-march=i686" ;;
+    *) echo "ABI no soportada: $ABI" >&2; exit 1 ;;
+  esac
+  echo "=== Puente Orange DS $ABI ==="
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" \
+    --target="$TARGET" -O3 -DNDEBUG -fPIC -shared \
+    $ARCHFLAGS -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections \
+    -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+    app/src/main/cpp/orange_ds_bridge.c \
+    -o "$WORK/apk/lib/$ABI/liborangeds.so" -ldl -llog -ljnigraphics
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+    --strip-unneeded "$WORK/apk/lib/$ABI/liborangeds.so" || true
+done
 
 # 2) Recursos + manifiesto
 BT="$ANDROID_HOME/build-tools/35.0.0"

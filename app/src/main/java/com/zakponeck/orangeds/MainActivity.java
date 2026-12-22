@@ -58,7 +58,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -1377,6 +1377,15 @@ public class MainActivity extends Activity {
         box.setPadding(dp(16), dp(8), dp(16), dp(8));
 
         sectionLabel(box, "Rendimiento");
+        TextView devNote = new TextView(this);
+        devNote.setText("Este equipo: " + DeviceCompat.summary(this)
+                + ". APK universal: arm64-v8a y x86_64 con JIT; "
+                + "armeabi-v7a y x86 con intérprete (más lento).");
+        devNote.setTextColor(Color.rgb(200, 180, 160));
+        devNote.setTextSize(13);
+        devNote.setLineSpacing(0, 1.2f);
+        devNote.setPadding(dp(2), dp(4), dp(2), dp(4));
+        box.addView(devNote);
         choiceSetting(box, p, "profile", "Perfil",
                 new String[]{"Rendimiento", "Equilibrado", "Calidad", "Batería", "Automático"},
                 new int[]{0, 1, 2, 3, 4},
@@ -1385,7 +1394,10 @@ public class MainActivity extends Activity {
                 new String[]{"Automático", "Sin saltos", "1", "2", "3"},
                 new int[]{-1, 0, 1, 2, 3},
                 Math.max(-1, Math.min(3, prefs.getInt("frameskip", -1))), null);
-        boolSetting(box, p, "jit", "JIT (compilación rápida)", true);
+        boolSetting(box, p, "jit", DeviceCompat.jitAvailable()
+                ? "JIT (compilación rápida)"
+                : "JIT (no disponible en " + DeviceCompat.primaryAbi() + ")",
+                DeviceCompat.jitAvailable());
         choiceSetting(box, p, "jit_block", "Bloque JIT",
                 new String[]{"8", "16", "32"}, new int[]{8, 16, 32}, 32, null);
         boolSetting(box, p, "threaded", "Renderizado en hilos", true);

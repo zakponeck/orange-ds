@@ -449,7 +449,9 @@ public class EmulatorActivity extends Activity {
         ctrlAlpha = prefs.getFloat("ctrl_alpha", 1f);
         if (!(ctrlAlpha >= 0.3f && ctrlAlpha <= 1f)) ctrlAlpha = 1f;
         // Núcleo: explícito por juego o defecto del perfil.
-        jitOn = prefs.getBoolean(gamePrefix + "jit", true);
+        // v2.7: JIT solo en arm64-v8a/x86_64; en 32 bits intérprete.
+        jitOn = DeviceCompat.jitAvailable()
+                && prefs.getBoolean(gamePrefix + "jit", true);
         jitBlock = clampInt(prefs.getInt(gamePrefix + "jit_block", defaultJitBlock()), 1, 32);
         threadedOn = prefs.getBoolean(gamePrefix + "threaded", defaultThreaded());
         consoleMode = clampInt(prefs.getInt(gamePrefix + "console_mode", 0), 0, 1);
@@ -511,6 +513,10 @@ public class EmulatorActivity extends Activity {
     }
 
     private boolean defaultThreaded() {
+        // v2.7: en gama baja/RAM baja/pocos núcleos, sin hilos extra
+        // por defecto para no robar CPU al audio ni calentar.
+        if (DeviceCompat.lowRam(this) || DeviceCompat.cores() <= 4)
+            return false;
         return profile == 0 || profile == 1 || profile == 4;
     }
 
@@ -3266,7 +3272,10 @@ public class EmulatorActivity extends Activity {
             audioBtn.setText("Audio: " + (audioOn ? "Activado · " + audioRouteLabel() : "Silencio")
                     + " (volumen con botones del teléfono)");
             volumeBtn.setText("🔊 Volumen: " + Math.round(audioVolume * 100) + "%");
-            jitBtn.setText("JIT: " + onOff(jitOn) + " (aplica al reabrir)");
+            jitBtn.setText(DeviceCompat.jitAvailable()
+                    ? "JIT: " + onOff(jitOn) + " (aplica al reabrir)"
+                    : "JIT: no disponible en " + DeviceCompat.primaryAbi()
+                            + " (intérprete, más lento)");
             jitBlockBtn.setText("Bloque JIT: " + jitBlock + " (aplica al reabrir)");
             threadedBtn.setText("Renderer por hilos: " + onOff(threadedOn));
             consoleBtn.setText("Consola: " + (consoleMode == 1 ? "DSi" : "DS")
@@ -3482,6 +3491,13 @@ public class EmulatorActivity extends Activity {
             refresh.run();
         });
         jitBtn.setOnClickListener(v -> {
+            if (!DeviceCompat.jitAvailable()) {
+                toast("Este celular es " + DeviceCompat.primaryAbi()
+                        + ": melonDS no tiene JIT de 32 bits, va con "
+                        + "intérprete. Usa perfil Rendimiento y frameskip "
+                        + "automático.");
+                return;
+            }
             jitOn = !jitOn;
             prefs.edit().putBoolean(gamePrefix + "jit", jitOn).apply();
             refresh.run();
