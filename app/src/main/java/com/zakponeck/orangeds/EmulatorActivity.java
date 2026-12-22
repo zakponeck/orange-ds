@@ -83,7 +83,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.10: compatibilidad/optimización real (ABI efectiva y página 16 KB en DeviceCompat, .so 64 bits alineadas a 16 KB, perfil Auto adaptativo por gama, Commons Compress 1.27.1/IO 2.22.0, créditos en Ajustes); sobre v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.11: voz real PCM al núcleo (parche ORANGE_DS_MIC_PCM), presentación OpenGL ES 3.0 opcional con filtros en shader (no renderer interno: ese pide GL core 3.1/GLSL 140 de escritorio), RetroAchievements local en juego evaluando MemAddr sobre MainRAM, diagnóstico STUN/NAT para online e intento guardado de estados DSi con respaldo; sobre v2.10: compatibilidad/optimización real (ABI efectiva y página 16 KB en DeviceCompat, .so 64 bits alineadas a 16 KB, perfil Auto adaptativo por gama, Commons Compress 1.27.1/IO 2.22.0, créditos en Ajustes); sobre v2.9: pulido biblioteca/controles/pantallas (48 dp, insets con cutout, texto, rotación, HUD/audio/batería); sobre v2.8 editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -110,6 +110,9 @@ public class EmulatorActivity extends Activity {
     private static final double[] SPEEDS = {0.5, 1, 2, 4, 8};
 
     private GameView gameView;
+    private GlPresentationView glView;
+    private volatile boolean glEnabled;   // presentación OpenGL ES 3.0
+    private boolean glFailNotified;
     private volatile boolean running = false;
     private volatile boolean paused = false;
     private Thread emuThread;
@@ -174,6 +177,7 @@ public class EmulatorActivity extends Activity {
     private volatile boolean stylusZoom;
     private volatile boolean rewindOn;
     private volatile boolean micReal;
+    private volatile boolean micVoice;    // v2.11: voz PCM real (no solo soplido)
     private volatile boolean gamepadSwap;
     private volatile int presentationScale = 1;
     private volatile boolean thermalGuard = true;
@@ -266,6 +270,12 @@ public class EmulatorActivity extends Activity {
     private Thread micThread;
     private AudioRecord micRecord;
 
+    // RetroAchievements local en juego (v2.11)
+    private volatile boolean raEnabled;
+    private volatile List<RetroLocal.Achievement> raList = new ArrayList<>();
+    private volatile boolean raThreadRun = false;
+    private Thread raThread;
+
     // WiFi local / sala multijugador
     private WifiManager.MulticastLock multicastLock;
     private MultiplayerRoom multiplayerRoom;
@@ -321,6 +331,35 @@ public class EmulatorActivity extends Activity {
         root.setClipChildren(false);
         root.setClipToPadding(false);
 
+        // v2.11: presentación OpenGL ES 3.0 bajo GameView (que sigue
+        // llevando tacto/HUD/lupa). Apagada por defecto; si el contexto
+        // ES 3.0 falla, GameView vuelve al Canvas y avisa una vez.
+        glView = new GlPresentationView(this, new GlPresentationView.FrameSource() {
+            @Override public int[] copyFramePixels(int[] reuse) {
+                synchronized (bitmapLock) {
+                    return GlPresentationView.pixelsFrom(
+                            bitmaps[frontBitmap], frameW, frameH, reuse);
+                }
+            }
+            @Override public Rect[] screenRects() {
+                if (screenMode == 0)
+                    return new Rect[]{new Rect(screenRectTop),
+                            new Rect(screenRectBottom)};
+                return new Rect[]{new Rect(wholeRect)};
+            }
+            @Override public int[] sourceHalves() {
+                if (screenMode != 0) return null;
+                int bottom = bottomHalfIndex();
+                return new int[]{1 - bottom, bottom};
+            }
+            @Override public int filter() { return filter; }
+            @Override public int presentationScale() {
+                return presentationScale;
+            }
+        });
+        glView.setVisibility(glEnabled ? View.VISIBLE : View.GONE);
+        root.addView(glView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         gameView = new GameView(this);
         root.addView(gameView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -524,6 +563,11 @@ public class EmulatorActivity extends Activity {
         stylusZoom = prefs.getBoolean(gamePrefix + "stylus_zoom", false);
         rewindOn = prefs.getBoolean(gamePrefix + "rewind", false);
         micReal = prefs.getBoolean(gamePrefix + "mic_real", false);
+        micVoice = prefs.getBoolean(gamePrefix + "mic_voice", false);
+        glEnabled = prefs.getBoolean(gamePrefix + "gl_presentation", false);
+        raEnabled = prefs.getBoolean(gamePrefix + "ra_local_on", false);
+        raList = RetroLocal.deserialize(
+                prefs.getString(gamePrefix + "ra_local_list", ""));
         gamepadSwap = prefs.getBoolean(gamePrefix + "gamepad_swap", false);
         presentationScale = clampInt(prefs.getInt(gamePrefix + "presentation_scale", 1), 1, 3);
         thermalGuard = prefs.getBoolean(gamePrefix + "thermal_guard", true);
@@ -624,7 +668,8 @@ public class EmulatorActivity extends Activity {
         Native.setOption("melonds_jit_branch_optimisations", "enabled");
         Native.setOption("melonds_jit_literal_optimisations", "enabled");
         Native.setOption("melonds_jit_fast_memory", "enabled");
-        // Software 1x siempre: nada de OpenGL ni resolución interna.
+        // Software 1x siempre: el OpenGL del núcleo es GL core 3.1/
+        // GLSL 140 de escritorio (no GLES); la GPU va en presentación.
         Native.setOption("melonds_opengl_renderer", "disabled");
         Native.setOption("melonds_opengl_resolution", "1x native (256x192)");
         Native.setOption("melonds_opengl_better_polygons", "disabled");
@@ -1859,10 +1904,11 @@ public class EmulatorActivity extends Activity {
         }, "macro").start();
     }
 
-    // ---- Micrófono real por soplido ----
-    // Honesto: el núcleo no recibe tu voz; el micrófono del teléfono solo
-    // detecta el soplido (volumen) y activa el ruido Blow/White del núcleo
-    // (botón L2) mientras soplas.
+    // ---- Micrófono real: soplido o voz PCM (v2.11) ----
+    // Modo soplido: detecta volumen y activa el ruido Blow/White (L2).
+    // Modo voz: PCM mono 44.1 kHz del teléfono entra de verdad al
+    // MicInputFrame del núcleo (parche ORANGE_DS_MIC_PCM en build.sh);
+    // si el núcleo no trae el puente, se avisa y cae a soplido.
     private void setMicReal(boolean on) {
         micReal = on;
         prefs.edit().putBoolean(gamePrefix + "mic_real", on).apply();
@@ -1883,7 +1929,9 @@ public class EmulatorActivity extends Activity {
         super.onRequestPermissionsResult(req, perms, results);
         if (req == REQ_MIC) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
-                toast("Micrófono listo: sopla y se activa el ruido del juego");
+                toast(micVoice && Native.micPcmSupported()
+                        ? "Micrófono listo: tu voz entra al juego"
+                        : "Micrófono listo: sopla y se activa el ruido del juego");
                 startMic();
             } else {
                 micReal = false;
@@ -1910,10 +1958,25 @@ public class EmulatorActivity extends Activity {
                     throw new IllegalStateException("AudioRecord");
                 micRecord.startRecording();
                 short[] buf = new short[2048];
+                short[] gained = new short[2048];
                 boolean blowing = false;
+                boolean voice = micVoice && Native.micPcmSupported();
+                if (micVoice && !voice)
+                    runOnUiThread(() -> toast("Este núcleo no trae puente "
+                            + "de voz: micrófono en modo soplido"));
                 while (micThreadRun) {
                     int n = micRecord.read(buf, 0, buf.length);
                     if (n <= 0) continue;
+                    if (voice) {
+                        // Ganancia x2 con recorte: el DS escucha bajito.
+                        for (int i = 0; i < n; i++) {
+                            int v = buf[i] * 2;
+                            gained[i] = (short) Math.max(-32768,
+                                    Math.min(32767, v));
+                        }
+                        Native.feedMicPcm(gained, n);
+                        continue;
+                    }
                     double sum = 0;
                     for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
                     double rms = Math.sqrt(sum / n);
@@ -1936,7 +1999,7 @@ public class EmulatorActivity extends Activity {
                 }
                 micThreadRun = false;
             }
-        }, "mic-blow");
+        }, "mic-real");
         micThread.start();
     }
 
@@ -2030,6 +2093,87 @@ public class EmulatorActivity extends Activity {
 
     private boolean statesDisabled() {
         return effectiveConsole == 1; // el núcleo no soporta estados en DSi
+    }
+
+    // v2.11 intento honesto de estados DSi: el núcleo rechaza serialize
+    // en DSi (retro_serialize devuelve false y DoSavestate ni siquiera
+    // guarda los 16 MB de RAM ni los subsistemas DSi, así que quitar el
+    // candado daría estados corruptos). Aquí se intenta de verdad con
+    // guardas: respaldo fechado del .sav antes, archivo .dsistate
+    // separado con CRC, y carga solo si el núcleo algún día acepta y el
+    // tamaño coincide. Hoy lo normal es que avise del rechazo sin tocar
+    // tu partida ni tus estados DS.
+    private void dsiStateAttempt(boolean saving, int slot) {
+        new Thread(() -> {
+            String msg;
+            synchronized (emuLock) {
+                try {
+                    if (!coreAlive) throw new Exception("núcleo descargado");
+                    // Respaldo del .sav antes de cualquier intento.
+                    byte[] ram = Native.getSaveRam();
+                    if (ram != null && ram.length > 0) {
+                        File bak = new File(saveFile.getAbsolutePath()
+                                + ".antes-dsi-estado.bak");
+                        try (FileOutputStream os = new FileOutputStream(bak)) {
+                            os.write(ram);
+                        }
+                    }
+                    File f = stateFile(".dsistate" + slot);
+                    if (saving) {
+                        byte[] data = Native.serializeState();
+                        if (data == null || data.length == 0) {
+                            msg = "El núcleo rechazó guardar estado en DSi "
+                                    + "(serialize no soportado: no guarda RAM "
+                                    + "DSi completa ni subsistemas). Tu .sav "
+                                    + "quedó respaldado y tu partida intacta";
+                        } else {
+                            File tmp = new File(f.getAbsolutePath() + ".tmp");
+                            try (FileOutputStream os =
+                                         new FileOutputStream(tmp)) {
+                                os.write(wrapAutoState(data));
+                                os.getFD().sync();
+                            }
+                            if (!tmp.renameTo(f)) {
+                                tmp.delete();
+                                throw new Exception("no se pudo guardar");
+                            }
+                            msg = "Estado DSi experimental " + slot
+                                    + " guardado (" + formatSize(data.length)
+                                    + "); puede no cargar en otro núcleo";
+                        }
+                    } else {
+                        if (!f.exists()) {
+                            msg = "No hay estado DSi experimental en el slot "
+                                    + slot;
+                        } else {
+                            byte[] data = unwrapState(readAll(f));
+                            int expected = Native.serializeSize();
+                            if (data == null) {
+                                msg = "Estado DSi dañado (CRC): no se cargó";
+                            } else if (expected <= 0) {
+                                msg = "El núcleo no acepta cargar estados "
+                                        + "en DSi (serializeSize=0): no se "
+                                        + "tocó tu partida";
+                            } else if (data.length != expected) {
+                                msg = "El estado DSi no coincide con este "
+                                        + "núcleo (" + data.length + " vs "
+                                        + expected + "): no se cargó";
+                            } else if (Native.unserializeState(data)) {
+                                msg = "Estado DSi experimental " + slot
+                                        + " cargado";
+                            } else {
+                                msg = "El núcleo rechazó el estado DSi: "
+                                        + "tu .sav sigue respaldado";
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    msg = "Intento de estado DSi falló sin tocar tu partida";
+                }
+            }
+            final String m = msg;
+            runOnUiThread(() -> toast(m));
+        }, "dsi-state").start();
     }
 
     private Thread saveState(String suffix, String label) {
@@ -2784,6 +2928,257 @@ public class EmulatorActivity extends Activity {
                 .setNegativeButton("Cancelar", null)
                 .show();
     }
+    // ---- RetroAchievements local en juego (v2.11) ----
+    // Evalúa MemAddr contra MainRAM en vivo y desbloquea SOLO en local:
+    // sin rcheevos no hay envío oficial a retroachievements.org.
+    private void startRaPoller() {
+        if (raThreadRun) return;
+        raThreadRun = true;
+        raThread = new Thread(() -> {
+            while (raThreadRun) {
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                if (!raEnabled || !coreAlive || paused || !running)
+                    continue;
+                List<RetroLocal.Achievement> list = raList;
+                if (list == null || list.isEmpty()) continue;
+                // RAM por páginas de 4 KB bajo demanda: no se copian
+                // 4 MB cada 250 ms, solo las páginas que miran los logros.
+                java.util.Map<Integer, byte[]> pages = new HashMap<>();
+                RetroLocal.Ram ram = address -> {
+                    if (address < 0 || address >= RetroLocal.RAM_SIZE)
+                        return -1;
+                    int page = address / 4096;
+                    byte[] data = pages.get(page);
+                    if (data == null) {
+                        data = Native.readSystemRam(page * 4096, 4096);
+                        if (data == null) data = new byte[0];
+                        pages.put(page, data);
+                    }
+                    int off = address - page * 4096;
+                    return off < data.length ? data[off] & 0xFF : -1;
+                };
+                boolean changed = false;
+                for (RetroLocal.Achievement a : list) {
+                    if (a.unlocked || a.compiled == null) continue;
+                    boolean hit;
+                    try {
+                        hit = a.compiled.evaluate(ram);
+                    } catch (Exception e) {
+                        hit = false;
+                    }
+                    if (hit) {
+                        a.unlocked = true;
+                        a.unlockedAt = System.currentTimeMillis();
+                        changed = true;
+                        final String title = a.title;
+                        final int points = a.points;
+                        runOnUiThread(() -> toast("🏆 Logro local: " + title
+                                + (points > 0 ? " (+" + points + ")" : "")));
+                    }
+                }
+                if (changed) saveRaList();
+            }
+        }, "ra-local");
+        raThread.setDaemon(true);
+        raThread.start();
+    }
+
+    private void saveRaList() {
+        prefs.edit().putString(gamePrefix + "ra_local_list",
+                RetroLocal.serialize(raList)).apply();
+    }
+
+    private String raStatusText() {
+        int total = raList.size(), unlocked = 0, points = 0, unsupported = 0;
+        for (RetroLocal.Achievement a : raList) {
+            if (a.unlocked) { unlocked++; points += a.points; }
+            if (a.compiled == null) unsupported++;
+        }
+        return (raEnabled ? "Activado" : "Desactivado") + " · " + unlocked
+                + "/" + total + " logros locales · " + points + " puntos"
+                + (unsupported > 0
+                ? " · " + unsupported + " con lógica no soportada" : "");
+    }
+
+    private void raDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        TextView intro = new TextView(this);
+        intro.setText("Logros evaluados en vivo contra la memoria del "
+                + "juego y desbloqueados SOLO en este teléfono. Sin "
+                + "rcheevos en el núcleo no se envían a "
+                + "retroachievements.org ni cuentan oficiales.\n\n"
+                + raStatusText());
+        intro.setTextColor(Color.rgb(220, 200, 180));
+        intro.setTextSize(14);
+        intro.setLineSpacing(0, 1.2f);
+        box.addView(intro);
+        EditText gameId = roomField(box, "ID del juego en RetroAchievements",
+                prefs.getString(gamePrefix + "ra_game_id", ""), false);
+        gameId.setHint("Ej. 1234 (sale en la URL del juego en RA)");
+        gameId.setInputType(InputType.TYPE_CLASS_NUMBER);
+        TextView listView = new TextView(this);
+        listView.setTextColor(Color.rgb(200, 255, 200));
+        listView.setTextSize(13);
+        listView.setLineSpacing(0, 1.25f);
+        listView.setPadding(dp(4), dp(10), dp(4), dp(4));
+        StringBuilder sb = new StringBuilder();
+        for (RetroLocal.Achievement a : raList) {
+            sb.append(a.unlocked ? "🏆 " : "⬜ ").append(a.title);
+            if (a.points > 0) sb.append(" (").append(a.points).append(")");
+            if (a.compiled == null)
+                sb.append(" — no soportado: ").append(a.unsupported);
+            sb.append('\n');
+            if (!a.description.isEmpty())
+                sb.append("   ").append(a.description).append('\n');
+        }
+        listView.setText(sb.length() == 0
+                ? "Sin logros cargados: descarga la lista oficial con el "
+                        + "ID del juego o agrega uno propio."
+                : sb.toString());
+        box.addView(listView);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("🏆 RetroAchievements en juego (local)")
+                .setView(scroll)
+                .setPositiveButton("Descargar logros del juego", (d, w) -> {
+                    String id = gameId.getText().toString().trim();
+                    prefs.edit().putString(gamePrefix + "ra_game_id", id)
+                            .apply();
+                    downloadRaAchievements(id);
+                })
+                .setNeutralButton(raEnabled ? "Desactivar" : "Activar",
+                        (d, w) -> {
+                            raEnabled = !raEnabled;
+                            prefs.edit().putBoolean(
+                                    gamePrefix + "ra_local_on", raEnabled)
+                                    .apply();
+                            if (raEnabled) {
+                                for (RetroLocal.Achievement a : raList)
+                                    if (a.compiled != null)
+                                        a.compiled.resetState();
+                                startRaPoller();
+                            }
+                            toast("RetroAchievements local "
+                                    + (raEnabled ? "activado" : "desactivado"));
+                        })
+                .setNegativeButton("Cerrar", null)
+                .show();
+    }
+
+    private void downloadRaAchievements(String gameId) {
+        String user = prefs.getString("ra_user", "");
+        String key = prefs.getString("ra_key", "");
+        if (gameId == null || gameId.isEmpty()) {
+            toast("Pon el ID del juego en RetroAchievements");
+            return;
+        }
+        if (user == null || user.isEmpty() || key == null || key.isEmpty()) {
+            toast("Primero guarda tu usuario y clave API de RA en la "
+                    + "biblioteca (menú del juego → RetroAchievements)");
+            return;
+        }
+        toast("Descargando logros de RetroAchievements…");
+        new Thread(() -> {
+            String msg;
+            try {
+                String api = "https://retroachievements.org/API/"
+                        + "API_GetGameExtended.php?z="
+                        + java.net.URLEncoder.encode(user, "UTF-8")
+                        + "&y=" + java.net.URLEncoder.encode(key, "UTF-8")
+                        + "&i=" + java.net.URLEncoder.encode(gameId, "UTF-8");
+                java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                        new java.net.URL(api).openConnection();
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                int code = conn.getResponseCode();
+                if (code != 200) throw new java.io.IOException("HTTP " + code);
+                StringBuilder body = new StringBuilder();
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(
+                                conn.getInputStream(), "UTF-8"))) {
+                    char[] buf = new char[8192];
+                    int n;
+                    while ((n = br.read(buf)) > 0) body.append(buf, 0, n);
+                }
+                org.json.JSONObject root =
+                        new org.json.JSONObject(body.toString());
+                List<RetroLocal.Achievement> fresh = new ArrayList<>();
+                // Achievements llega como objeto {id: {...}} o arreglo.
+                Object ach = root.opt("Achievements");
+                List<org.json.JSONObject> items = new ArrayList<>();
+                if (ach instanceof org.json.JSONObject) {
+                    org.json.JSONObject obj = (org.json.JSONObject) ach;
+                    java.util.Iterator<String> keys = obj.keys();
+                    while (keys.hasNext())
+                        items.add(obj.getJSONObject(keys.next()));
+                } else if (ach instanceof org.json.JSONArray) {
+                    org.json.JSONArray arr = (org.json.JSONArray) ach;
+                    for (int i = 0; i < arr.length(); i++)
+                        items.add(arr.getJSONObject(i));
+                }
+                java.util.Map<Long, RetroLocal.Achievement> old =
+                        new HashMap<>();
+                for (RetroLocal.Achievement a : raList) old.put(a.id, a);
+                int unsupported = 0;
+                for (org.json.JSONObject o : items) {
+                    String type = o.optString("Type", "official");
+                    if (!type.isEmpty() && !"official".equals(type)) continue;
+                    RetroLocal.Achievement a = new RetroLocal.Achievement();
+                    a.id = o.optLong("ID", 0);
+                    a.title = o.optString("Title", "Logro " + a.id);
+                    a.description = o.optString("Description", "");
+                    a.points = o.optInt("Points", 0);
+                    a.memAddr = o.optString("MemAddr", "");
+                    String[] err = new String[1];
+                    a.compiled = RetroLocal.compile(a.memAddr, err);
+                    a.unsupported = a.compiled == null ? err[0] : null;
+                    if (a.compiled == null) unsupported++;
+                    RetroLocal.Achievement prev = old.get(a.id);
+                    if (prev != null && prev.unlocked) {
+                        a.unlocked = true;
+                        a.unlockedAt = prev.unlockedAt;
+                    }
+                    fresh.add(a);
+                }
+                // Logros propios (id negativo) se conservan.
+                for (RetroLocal.Achievement a : raList)
+                    if (a.id < 0) fresh.add(a);
+                raList = fresh;
+                saveRaList();
+                String title = root.optString("Title", "juego " + gameId);
+                msg = fresh.size() + " logros de " + title + " cargados"
+                        + (unsupported > 0 ? " (" + unsupported
+                        + " con lógica no soportada aquí)" : "")
+                        + ". Activa RA local para evaluarlos en juego";
+            } catch (Exception e) {
+                msg = "No se pudieron descargar los logros: "
+                        + e.getMessage();
+            }
+            final String m = msg;
+            runOnUiThread(() -> toast(m));
+        }, "ra-download").start();
+    }
+
+    // Diagnóstico online STUN/NAT (v2.11): solo al tocar, sin fondo.
+    private void netDiagDialog() {
+        toast("Consultando tu NAT por STUN (2 servidores públicos)…");
+        new Thread(() -> {
+            String result = NetDiag.run();
+            runOnUiThread(() -> new AlertDialog.Builder(this)
+                    .setTitle("🩺 Diagnóstico online")
+                    .setMessage(result)
+                    .setPositiveButton("Entendido", null)
+                    .show());
+        }, "net-diag").start();
+    }
+
     private void onlineInfoDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("🌐 Multijugador / online")
@@ -2797,7 +3192,10 @@ public class EmulatorActivity extends Activity {
                         + " y " + MultiplayerRoom.CONTROL_PORT + ".\n\n"
                         + "No: Nintendo WFC oficial ni servidores de Nintendo; eso ya "
                         + "no existe y melonAP/libslirp no va en esta ruta. La sala es "
-                        + "entre teléfonos Orange DS con el mismo juego/modo del juego.")
+                        + "entre teléfonos Orange DS con el mismo juego/modo del juego.\n\n"
+                        + "Si un invitado de internet no entra, usa el "
+                        + "diagnóstico STUN/NAT en Ajustes: dice si es "
+                        + "CGNAT, NAT simétrico o si basta reenviar puertos.")
                 .setPositiveButton("Entendido", null)
                 .show();
     }
@@ -3250,6 +3648,7 @@ public class EmulatorActivity extends Activity {
             toast("WiFi local activado: multijugador local en tu red "
                     + "(no es Nintendo WFC)");
         if (micReal) startMic();
+        startRaPoller();
         emuThread = new Thread(this::emuLoop, "orange-ds-emu");
         emuThread.setPriority(Thread.MAX_PRIORITY - 1);
         emuThread.start();
@@ -3819,6 +4218,7 @@ public class EmulatorActivity extends Activity {
         Button coverBtn = settingsBtn(box, v -> captureCover());
         Button playtimeBtn = settingsBtn(box, null);
         Button cheatsBtn = settingsBtn(box, v -> cheatsDialog());
+        Button raBtn = settingsBtn(box, v -> raDialog());
         Button macroRunBtn = settingsBtn(box, v -> runMacro());
         Button macroRecordBtn = settingsBtn(box, null);
         Button macroEditBtn = settingsBtn(box, v -> macroDialog());
@@ -3837,6 +4237,7 @@ public class EmulatorActivity extends Activity {
         Button fpsBtn = settingsBtn(box, null);
         Button batteryBtn = settingsBtn(box, null);
         Button presentationBtn = settingsBtn(box, null);
+        Button glBtn = settingsBtn(box, null);
         Button tvBtn = settingsBtn(box, null);
         Button thermalBtn = settingsBtn(box, null);
 
@@ -3853,6 +4254,7 @@ public class EmulatorActivity extends Activity {
         Button remapBtn = settingsBtn(box, v -> remapDialog());
         Button micRealBtn = settingsBtn(box, null);
         Button micTypeBtn = settingsBtn(box, null);
+        Button micVoiceBtn = settingsBtn(box, null);
 
         box.addView(sectionLabel("RENDIMIENTO Y AUDIO"));
         Button profileBtn = settingsBtn(box, null);
@@ -3864,8 +4266,10 @@ public class EmulatorActivity extends Activity {
         Button threadedBtn = settingsBtn(box, null);
         TextView rendererNote = new TextView(this);
         rendererNote.setText("Renderer software 1x (256x192 por pantalla). "
-                + "Sin OpenGL ni resolución interna en esta ruta libretro: "
-                + "el escalado/filtro es de presentación.\n"
+                + "El OpenGL interno del núcleo pide GL core 3.1/GLSL 140 "
+                + "de escritorio y Android trae OpenGL ES: sin resolución "
+                + "interna 3D. La presentación OpenGL ES 3.0 escala y "
+                + "filtra en GPU el frame 1x.\n"
                 + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
                 + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
                 + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0). "
@@ -3886,13 +4290,16 @@ public class EmulatorActivity extends Activity {
         Button wifiBtn = settingsBtn(box, null);
         Button roomBtn = settingsBtn(box, v -> multiplayerDialog());
         Button onlineBtn = settingsBtn(box, v -> onlineInfoDialog());
+        Button diagBtn = settingsBtn(box, v -> netDiagDialog());
         Button gbaBtn = settingsBtn(box, null);
 
         box.addView(sectionLabel("JUEGO"));
         Button resetBtn = settingsBtn(box, null);
         Button exitBtn = settingsBtn(box, null);
 
-        saveStateBtn.setText("💾 Guardar estado… (10 slots)");
+        saveStateBtn.setText(statesDisabled()
+                ? "💾 Estado DSi experimental… (intento con respaldo)"
+                : "💾 Guardar estado… (10 slots)");
         loadStateBtn.setText("📂 Cargar estado… (10 slots)");
         rewind2Btn.setText("⏪ Rebobinar 2 s");
         rewind10Btn.setText("⏪⏪ Rebobinar 10 s");
@@ -3901,6 +4308,8 @@ public class EmulatorActivity extends Activity {
         mp4Btn.setText("🎬 Grabar MP4 de 10 s (video, sin audio)");
         notesBtn.setText("📝 Notas y guía offline");
         onlineBtn.setText("🌐 Multijugador / online: qué sí y qué no");
+        diagBtn.setText("🩺 Diagnóstico online (NAT/CGNAT por STUN)");
+        raBtn.setText("🏆 RetroAchievements en juego (local)…");
         coverBtn.setText("🖼 Usar esta pantalla como portada");
         macroRunBtn.setText("▶ Ejecutar macro (botón M▶)");
         macroEditBtn.setText("✏ Editar macro…");
@@ -3943,6 +4352,8 @@ public class EmulatorActivity extends Activity {
                     + (batteryPct >= 0 ? " (" + batteryPct + "%)" : ""));
             presentationBtn.setText("Escalado de presentación: " + presentationScale + "x"
                     + (presentationScale == 1 ? " nítido" : " suave") + " (núcleo software 1x)");
+            glBtn.setText("Presentación OpenGL ES 3.0 (GPU): " + onOff(glEnabled)
+                    + " (escala/filtra en GPU; no sube resolución interna)");
             tvBtn.setText("Pantalla externa / TV: "
                     + new String[]{"Apagada", "Solo superior", "Ambas pantallas"}[tvMode]);
             thermalBtn.setText("Protección por calor/batería: " + onOff(thermalGuard)
@@ -3960,8 +4371,11 @@ public class EmulatorActivity extends Activity {
             turboABtn.setText("Turbo A (mantener = repetir): " + onOff(turboA));
             turboBBtn.setText("Turbo B (mantener = repetir): " + onOff(turboB));
             padSwapBtn.setText("Mando: intercambiar A/B y X/Y: " + onOff(gamepadSwap));
-            micRealBtn.setText("Micrófono real por soplido: " + onOff(micReal)
-                    + " (detecta el soplido, no tu voz)");
+            micRealBtn.setText("Micrófono del teléfono: " + onOff(micReal)
+                    + (micVoice ? " (modo voz real)" : " (modo soplido)"));
+            micVoiceBtn.setText("Modo micrófono: "
+                    + (micVoice ? "Voz real PCM al juego"
+                            : "Soplido (ruido generado)"));
             micTypeBtn.setText("Ruido de micrófono: "
                     + (micType == 1 ? "Ruido blanco" : "Soplido"));
             profileBtn.setText("Perfil: " + PROFILE_NAMES[profile]
@@ -4091,6 +4505,22 @@ public class EmulatorActivity extends Activity {
             updateBattery();
             refresh.run(); gameView.postInvalidate();
         });
+        glBtn.setOnClickListener(v -> {
+            glEnabled = !glEnabled;
+            glFailNotified = false;
+            prefs.edit().putBoolean(gamePrefix + "gl_presentation", glEnabled)
+                    .apply();
+            if (glView != null) {
+                glView.setVisibility(glEnabled ? View.VISIBLE : View.GONE);
+                if (glEnabled) glView.requestRender();
+            }
+            gameView.setBackgroundColor(glEnabled ? Color.TRANSPARENT
+                    : Color.rgb(16, 10, 6));
+            refresh.run(); gameView.postInvalidate();
+            toast(glEnabled
+                    ? "Presentación GPU OpenGL ES 3.0 activada"
+                    : "Presentación Canvas (la de siempre)");
+        });
         presentationBtn.setOnClickListener(v -> {
             presentationScale = presentationScale >= 3 ? 1 : presentationScale + 1;
             prefs.edit().putInt(gamePrefix + "presentation_scale", presentationScale).apply();
@@ -4159,6 +4589,18 @@ public class EmulatorActivity extends Activity {
             refresh.run();
         });
         micRealBtn.setOnClickListener(v -> { setMicReal(!micReal); refresh.run(); });
+        micVoiceBtn.setOnClickListener(v -> {
+            micVoice = !micVoice;
+            prefs.edit().putBoolean(gamePrefix + "mic_voice", micVoice).apply();
+            if (micVoice && !Native.micPcmSupported())
+                toast("Este núcleo no trae puente de voz: seguirá soplido");
+            else
+                toast(micVoice ? "Tu voz entrará al juego (PCM 44.1 kHz)"
+                        : "Modo soplido: ruido generado al soplar");
+            if (micReal) { stopMic(); startMic(); }
+            else if (micVoice) setMicReal(true);
+            refresh.run();
+        });
         micTypeBtn.setOnClickListener(v -> {
             micType = micType == 0 ? 1 : 0;
             prefs.edit().putInt(gamePrefix + "mic_type", micType).apply();
@@ -4337,10 +4779,10 @@ public class EmulatorActivity extends Activity {
 
     // 10 slots con miniatura y fecha; mantener pulsado borra el slot.
     private void stateDialog(boolean saving) {
-        if (statesDisabled()) {
-            toast("Estados no disponibles en modo DSi");
-            return;
-        }
+        final boolean dsi = statesDisabled();
+        if (dsi)
+            toast("DSi experimental: se intenta con respaldo del .sav; "
+                    + "el núcleo hoy rechaza estados DSi");
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -4351,7 +4793,7 @@ public class EmulatorActivity extends Activity {
         SimpleDateFormat fmt = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US);
         for (int i = 1; i <= 10; i++) {
             final int slot = i;
-            File f = stateFile(".state" + slot);
+            File f = stateFile((dsi ? ".dsistate" : ".state") + slot);
             LinearLayout rowView = new LinearLayout(this);
             rowView.setOrientation(LinearLayout.HORIZONTAL);
             rowView.setGravity(Gravity.CENTER_VERTICAL);
@@ -4395,7 +4837,9 @@ public class EmulatorActivity extends Activity {
 
             rowView.setOnClickListener(v -> {
                 dialog.dismiss();
-                if (saving) {
+                if (dsi) {
+                    dsiStateAttempt(saving, slot);
+                } else if (saving) {
                     saveState(".state" + slot, "Estado " + slot);
                 } else if (!f.exists()) {
                     toast("Ese estado está vacío");
@@ -4411,11 +4855,12 @@ public class EmulatorActivity extends Activity {
             rowView.setOnLongClickListener(v -> {
                 if (!f.exists()) return true;
                 new AlertDialog.Builder(this)
-                        .setTitle("Borrar estado " + slot)
+                        .setTitle("Borrar estado " + (dsi ? "DSi " : "") + slot)
                         .setMessage("¿Borrar este estado guardado?")
                         .setPositiveButton("Borrar", (d, w) -> {
                             f.delete();
-                            stateFile(".state" + slot + ".png").delete();
+                            if (!dsi)
+                                stateFile(".state" + slot + ".png").delete();
                             dialog.dismiss();
                             toast("Estado " + slot + " borrado");
                         })
@@ -4564,6 +5009,7 @@ public class EmulatorActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        if (glView != null && glEnabled) glView.onPause();
         paused = true;
         if (audio != null) {
             try { audio.pause(); audio.flush(); } catch (Exception ignored) {}
@@ -4585,6 +5031,10 @@ public class EmulatorActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (glView != null && glEnabled) {
+            glView.onResume();
+            glView.requestRender();
+        }
         paused = editMode || screenEditMode || settingsOpen;
         requestAudioFocus();
         audioFlushRequested = true;
@@ -4603,6 +5053,7 @@ public class EmulatorActivity extends Activity {
         paused = false;
         macroCancel = true;
         stopMic();
+        raThreadRun = false;
         if (gifRecording) {
             gifRecording = false;
             synchronized (gifFrames) {
@@ -4670,7 +5121,9 @@ public class EmulatorActivity extends Activity {
         GameView(Context context) {
             super(context);
             setContentDescription("Pantallas del juego; la inferior es táctil (stylus)");
-            setBackgroundColor(Color.rgb(16, 10, 6));
+            // Con presentación GL, fondo transparente para no taparla.
+            setBackgroundColor(glEnabled ? Color.TRANSPARENT
+                    : Color.rgb(16, 10, 6));
             hudPaint.setColor(Color.rgb(140, 255, 140));
             hudPaint.setTextSize(dp(14));
             hudPaint.setFakeBoldText(true);
@@ -4754,10 +5207,29 @@ public class EmulatorActivity extends Activity {
             }
         }
 
+        private boolean glActive() {
+            if (!glEnabled || glView == null) return false;
+            if (glView.failed()) {
+                if (!glFailNotified) {
+                    glFailNotified = true;
+                    glEnabled = false;
+                    prefs.edit().putBoolean(
+                            gamePrefix + "gl_presentation", false).apply();
+                    glView.setVisibility(View.GONE);
+                    setBackgroundColor(Color.rgb(16, 10, 6));
+                    toast("OpenGL ES 3.0 falló en este equipo: "
+                            + "vuelves a presentación Canvas");
+                }
+                return false;
+            }
+            return true;
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             int cw = getWidth(), ch = getHeight();
-            canvas.drawColor(Color.rgb(16, 10, 6));
+            boolean gl = glActive();
+            if (!gl) canvas.drawColor(Color.rgb(16, 10, 6));
             int w = frameW, h = frameH;
             paint.setFilterBitmap(filter == 1);
             paint.setAntiAlias(false);
@@ -4771,7 +5243,7 @@ public class EmulatorActivity extends Activity {
                         Math.min(top.left, bottom.left), Math.min(top.top, bottom.top),
                         Math.max(top.right, bottom.right), Math.max(top.bottom, bottom.bottom));
                 int topHalf = 1 - bottomHalfIndex();
-                synchronized (bitmapLock) {
+                if (!gl) synchronized (bitmapLock) {
                     Bitmap bmp = bitmaps[frontBitmap];
                     int first = screenEditMode ? 1 - editScreen : 0;
                     for (int n = 0; n < 2; n++) {
@@ -4790,14 +5262,17 @@ public class EmulatorActivity extends Activity {
                 wholeRect = dst;
                 screenRectTop = dst;
                 screenRectBottom = dst;
-                synchronized (bitmapLock) {
-                    Bitmap bmp = bitmaps[frontBitmap];
-                    srcTop.set(0, 0, w, h);
-                    canvas.drawBitmap(bmp, srcTop, dst, paint);
+                if (!gl) {
+                    synchronized (bitmapLock) {
+                        Bitmap bmp = bitmaps[frontBitmap];
+                        srcTop.set(0, 0, w, h);
+                        canvas.drawBitmap(bmp, srcTop, dst, paint);
+                    }
+                    drawFilterOverlay(canvas, dst);
                 }
-                drawFilterOverlay(canvas, dst);
             }
 
+            if (gl) glView.requestRender();
             drawStylusCursor(canvas);
             if (stylusZoom && touchPointer >= 0 && fingerX >= 0)
                 drawLoupe(canvas, cw, ch);

@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.11: voz PCM real (parche ORANGE_DS_MIC_PCM abajo) sobre v2.10.
 # v2.10: .so de 64 bits alineadas a página de 16 KB (equipos Android
 # 15+ con página de 16 KB; en 4 KB sigue funcionando igual) y
 # Commons Compress 1.27.1 + Commons IO 2.22.0.
@@ -305,6 +306,107 @@ if 'ORANGE_DS_MP_ROOM' not in s:
     assert s2 != s, 'MP section not found'
     open(p, 'w').write(s2)
 PY
+# Orange DS v2.11: voz real de micrófono. El libretro sin parche solo
+# genera ruido Blow/White al mantener L2; el núcleo sí acepta PCM real
+# en NDS::MicInputFrame (735 muestras/frame ≈ 44.1 kHz). Se agrega un
+# anillo SPSC y el símbolo orange_ds_mic_feed que el puente JNI busca
+# con dlsym (si falta, Java cae al modo soplido, sin fingir). También
+# se exporta el símbolo en link.T. Sin esto no hay voz en el juego.
+python3 - <<'PYEOF'
+p = 'core/src/libretro/libretro.cpp'; s = open(p).read()
+if 'ORANGE_DS_MIC_PCM' not in s:
+    ring = """
+// ---- Orange DS v2.11: micrófono PCM real (ORANGE_DS_MIC_PCM) ----
+// Anillo SPSC: productor = hilo de micrófono de Java vía puente JNI,
+// consumidor = retro_run (735 muestras por frame, 44.1 kHz mono).
+#define ORANGE_MIC_CAP 32768
+static s16 orangeMicRing[ORANGE_MIC_CAP];
+static volatile unsigned orangeMicHead = 0; // escribe productor
+static volatile unsigned orangeMicTail = 0; // lee consumidor
+extern "C" bool orange_ds_mic_feed(const s16* samples, int count)
+{
+   if (!samples || count <= 0) return false;
+   unsigned head = orangeMicHead;
+   unsigned tail = orangeMicTail;
+   unsigned used = head - tail;
+   if (used >= ORANGE_MIC_CAP) return false; // lleno: se descarta lo nuevo
+   unsigned room = ORANGE_MIC_CAP - used;
+   if ((unsigned)count > room) count = (int)room;
+   for (int i = 0; i < count; i++)
+      orangeMicRing[(head + i) & (ORANGE_MIC_CAP - 1)] = samples[i];
+   orangeMicHead = head + (unsigned)count;
+   return true;
+}
+// Devuelve 735 si copió voz a out (rellena con silencio si el productor
+// se detuvo con un resto); 0 si no hay voz que entregar este frame.
+static int orangeMicConsume(s16* out)
+{
+   static unsigned lastHead = 0;
+   static int staleFrames = 0;
+   unsigned head = orangeMicHead;
+   unsigned tail = orangeMicTail;
+   unsigned avail = head - tail;
+   if (head != lastHead) { lastHead = head; staleFrames = 0; }
+   else if (avail > 0) staleFrames++;
+   if (avail == 0) return 0;
+   if (avail < 735 && staleFrames < 10) return 0; // esperar bloque completo
+   unsigned n = avail < 735 ? avail : 735;
+   for (unsigned i = 0; i < n; i++)
+      out[i] = orangeMicRing[(tail + i) & (ORANGE_MIC_CAP - 1)];
+   for (unsigned i = n; i < 735; i++) out[i] = 0;
+   orangeMicTail = tail + n;
+   return 735;
+}
+"""
+    assert 'static u8 micNoiseType;' in s
+    s = s.replace('static u8 micNoiseType;',
+                  'static u8 micNoiseType;' + ring, 1)
+    old = """   if (input_state.holding_noise_btn)
+   {
+      if (micNoiseType)
+         Mic_FeedNoise();
+      else
+      {
+         s16 tmp[735];
+         for (int i = 0; i < 735; i++) tmp[i] = rand() & 0xFFFF;
+         NDS::MicInputFrame(tmp, 735);
+      }
+   }
+   else
+   {
+      NDS::MicInputFrame(NULL, 0);
+   }"""
+    new = """   {
+      // Orange DS v2.11: la voz PCM real manda sobre el ruido generado.
+      s16 micPcm[735];
+      if (orangeMicConsume(micPcm) > 0)
+      {
+         NDS::MicInputFrame(micPcm, 735);
+      }
+      else if (input_state.holding_noise_btn)
+      {
+         if (micNoiseType)
+            Mic_FeedNoise();
+         else
+         {
+            s16 tmp[735];
+            for (int i = 0; i < 735; i++) tmp[i] = rand() & 0xFFFF;
+            NDS::MicInputFrame(tmp, 735);
+         }
+      }
+      else
+      {
+         NDS::MicInputFrame(NULL, 0);
+      }
+   }"""
+    assert old in s, 'mic section not found'
+    s = s.replace(old, new, 1)
+    open(p, 'w').write(s)
+p = 'core/src/libretro/link.T'; s = open(p).read()
+if 'orange_ds_' not in s:
+    s = s.replace('global: retro_*;', 'global: retro_*; orange_ds_*;')
+    open(p, 'w').write(s)
+PYEOF
 # v2.7 universal: 4 arquitecturas en un solo APK (sin splits que
 # Brandon tenga que elegir). JIT solo 64 bits; 32 bits intérprete.
 ABIS="${ORANGE_DS_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"

@@ -52,3 +52,13 @@
   1.27.1 + Commons IO 2.22.0 leen `.7z` con solo XZ for Java, como antes.
 - Orange DS (interfaz y puente) es de zakponeck
   (vargvikernes05@gmail.com), publicado bajo GPL-3.0 como el núcleo.
+
+- Parches Orange DS a la copia del núcleo (automatizados en `build.sh`,
+  código GPL-3.0 como el resto):
+  - Sala multijugador (v2.4): `core/src/libretro/platform.cpp` filtra los
+    paquetes NiFi por hash de sala/contraseña y agrega relay del
+    anfitrión e invitado unicast internet/VPN.
+  - Voz real (v2.11): `core/src/libretro/libretro.cpp` agrega un anillo
+    PCM y el símbolo `orange_ds_mic_feed` (exportado en `link.T`) para
+    entregar el micrófono del teléfono a `NDS::MicInputFrame`; sin el
+    parche, libretro solo genera ruido Blow/White.

@@ -49,4 +49,18 @@ public final class Native {
      */
     public static native void setMultiplayerRoom(String roomHash, String passHash,
                                                  int mode, String peerIp);
+    /**
+     * v2.11 voz real: PCM mono 44.1 kHz del micrófono del teléfono hacia
+     * NDS::MicInputFrame del núcleo (parche Orange DS en build.sh; el
+     * libretro sin parche solo acepta ruido Blow/White). false si el
+     * núcleo cargado no trae el puente PCM.
+     */
+    public static native boolean feedMicPcm(short[] samples, int count);
+    public static native boolean micPcmSupported();
+    /**
+     * v2.11 RetroAchievements local: lee MainRAM del DS (RETRO_MEMORY_
+     * SYSTEM_RAM, 4 MB) para evaluar logros en juego. null fuera de rango
+     * o sin juego. Solo lectura; nunca escribe memoria del juego.
+     */
+    public static native byte[] readSystemRam(int address, int length);
 }

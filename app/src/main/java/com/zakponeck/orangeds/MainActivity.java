@@ -58,7 +58,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.11: voz PCM real, presentación OpenGL ES 3.0, RA local en juego, diagnóstico STUN/NAT, intento estados DSi; sobre v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -1477,12 +1477,16 @@ public class MainActivity extends Activity {
                 new String[]{"1x nítido", "2x suave", "3x suave"},
                 new int[]{1, 2, 3}, 1, null);
         boolSetting(box, p, "thermal_guard", "Protección por calor/batería", true);
+        boolSetting(box, p, "gl_presentation",
+                "Presentación OpenGL ES 3.0 (GPU)", false);
         choiceSetting(box, p, "tv_mode", "Pantalla externa / TV",
                 new String[]{"Apagada", "Solo superior", "Ambas pantallas"},
                 new int[]{0, 1, 2}, 0, null);
         TextView tvNote = new TextView(this);
-        tvNote.setText("El escalado es de presentación: el núcleo sigue software 1x; "
-                + "OpenGL/resolución interna no está compilado en esta ruta libretro.");
+        tvNote.setText("El escalado es de presentación: el núcleo sigue software 1x. "
+                + "Su OpenGL interno pide GL core 3.1/GLSL 140 de escritorio (Android "
+                + "trae OpenGL ES); en Ajustes del juego puedes activar la "
+                + "presentación OpenGL ES 3.0 por GPU.");
         tvNote.setTextColor(Color.rgb(200, 180, 160));
         tvNote.setTextSize(13);
         tvNote.setLineSpacing(0, 1.2f);
@@ -1921,15 +1925,16 @@ public class MainActivity extends Activity {
 
     /**
      * RetroAchievements: perfil y logros recientes por API oficial.
-     * Honesto: el núcleo libretro usado no trae rcheevos, así que Orange DS
-     * no desbloquea logros en juego todavía; esto no finge desbloqueos.
+     * Honesto: sin rcheevos no hay desbloqueo oficial; en juego (v2.11,
+     * Ajustes del juego) los logros se evalúan y desbloquean solo local.
      */
     private void retroAchievementsDialog(File rom) {
         LinearLayout box = dialogBox();
         TextView help = new TextView(this);
         help.setText("Consulta tu perfil y logros recientes con tu usuario y clave API de "
-                + "retroachievements.org. El desbloqueo dentro del juego necesita rcheevos, "
-                + "que este núcleo no trae: aquí no se fingen logros.");
+                + "retroachievements.org. En el juego, Ajustes → RetroAchievements "
+                + "en juego descarga la lista oficial y la evalúa en vivo, pero el "
+                + "desbloqueo es solo local: sin rcheevos no cuenta oficial.");
         help.setTextColor(Color.rgb(220, 205, 190));
         help.setTextSize(13);
         help.setLineSpacing(0, 1.2f);

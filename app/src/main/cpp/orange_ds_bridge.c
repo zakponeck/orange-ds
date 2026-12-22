@@ -4,7 +4,12 @@
 // variable-update, username/language en español, analógico derecho,
 // botones 12 mic / 13 swap / 14 lid / 15 touch, trucos seguros y
 // loadGameSpecial (DS + GBA en slot 2). Renderer software 1x: no hay
-// OpenGL ni resolución interna en esta ruta.
+// OpenGL ni resolución interna en esta ruta (el OpenGL del núcleo es
+// GLSL 140 / GL core 3.1 de escritorio, no GLES de Android; la GPU se
+// usa en la presentación OpenGL ES 3.0 de Java, v2.11).
+// v2.11: feedMicPcm (voz real 44.1 kHz al MicInputFrame del núcleo vía
+// símbolo orange_ds_mic_feed del parche en build.sh) y readSystemRam
+// (MainRAM solo lectura para RetroAchievements local en juego).
 #include <jni.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -53,6 +58,7 @@ struct retro_log_callback { void (*log)(unsigned level, const char* fmt, ...); }
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL 69
 #define RETRO_ENVIRONMENT_GET_INPUT_BITMASKS (51 | 0x10000)
 #define RETRO_MEMORY_SAVE_RAM 0
+#define RETRO_MEMORY_SYSTEM_RAM 2
 #define RETRO_LANGUAGE_SPANISH 3
 #define SLOT_1_2_BOOT 1
 
@@ -118,6 +124,9 @@ static int opt_count = 0;
 static volatile int variable_update = 0;
 static char save_dir[1024] = "";
 static int core_initialized = 0;
+// v2.11: puente PCM opcional del núcleo parcheado (build.sh). Si el
+// núcleo no lo trae, feedMicPcm devuelve false y Java cae a soplido.
+static bool (*mic_feed_fn)(const int16_t*, int) = NULL;
 static int game_loaded = 0;
 
 #define AUDIO_CAP (65536 * 2)
@@ -358,6 +367,8 @@ Java_com_zakponeck_orangeds_Native_loadCore(JNIEnv* env, jclass clazz, jstring c
     SYM(load_game); SYM(unload_game); SYM(get_memory_data); SYM(get_memory_size);
     SYM(serialize_size); SYM(serialize); SYM(unserialize);
     SYM_OPT(load_game_special); SYM_OPT(cheat_reset); SYM_OPT(cheat_set);
+    mic_feed_fn = (bool (*)(const int16_t*, int))
+        dlsym(core_handle, "orange_ds_mic_feed");
     pthread_mutex_lock(&frame_lock);
     ensure_framebuf(FB_MIN_W, FB_MIN_H);
     pthread_mutex_unlock(&frame_lock);
@@ -763,4 +774,48 @@ Java_com_zakponeck_orangeds_Native_setMultiplayerRoom(JNIEnv* env, jclass clazz,
     if (room) (*env)->ReleaseStringUTFChars(env, roomHash, room);
     if (pass) (*env)->ReleaseStringUTFChars(env, passHash, pass);
     if (peer) (*env)->ReleaseStringUTFChars(env, peerIp, peer);
+}
+
+
+// v2.11 voz real: entrega PCM mono 44.1 kHz al anillo del núcleo, que
+// lo consume a 735 muestras por frame en NDS::MicInputFrame. Sin el
+// símbolo (núcleo sin parche) devuelve false, sin fingir.
+JNIEXPORT jboolean JNICALL
+Java_com_zakponeck_orangeds_Native_feedMicPcm(JNIEnv* env, jclass clazz,
+        jshortArray samples, jint count) {
+    (void)clazz;
+    if (!mic_feed_fn || !samples || count <= 0) return JNI_FALSE;
+    jsize len = (*env)->GetArrayLength(env, samples);
+    if (count > len) count = len;
+    if (count > 8192) count = 8192;
+    int16_t tmp[8192];
+    (*env)->GetShortArrayRegion(env, samples, 0, count, tmp);
+    return mic_feed_fn(tmp, (int)count) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_zakponeck_orangeds_Native_micPcmSupported(JNIEnv* env, jclass clazz) {
+    (void)env; (void)clazz;
+    return mic_feed_fn ? JNI_TRUE : JNI_FALSE;
+}
+
+// v2.11 RetroAchievements local: copia de solo lectura de MainRAM
+// (RETRO_MEMORY_SYSTEM_RAM; el núcleo expone 4 MB aunque DSi tenga 16).
+JNIEXPORT jbyteArray JNICALL
+Java_com_zakponeck_orangeds_Native_readSystemRam(JNIEnv* env, jclass clazz,
+        jint address, jint length) {
+    (void)clazz;
+    if (!core_initialized || !game_loaded || !R.get_memory_data
+            || !R.get_memory_size) return NULL;
+    if (address < 0 || length <= 0 || length > 1024 * 1024) return NULL;
+    size_t size = R.get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
+    uint8_t* data = (uint8_t*)R.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+    if (!size || !data) return NULL;
+    if ((size_t)address >= size) return NULL;
+    if ((size_t)address + (size_t)length > size)
+        length = (jint)(size - (size_t)address);
+    jbyteArray arr = (*env)->NewByteArray(env, length);
+    if (arr) (*env)->SetByteArrayRegion(env, arr, 0, length,
+                                        (jbyte*)(data + address));
+    return arr;
 }
