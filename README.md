@@ -1,7 +1,7 @@
 # Orange DS
 
 Emulador de Nintendo DS/DSi para el realme C75 de Brandon, estilo Orange GBA.
-La **v2.5** corrige rendimiento/audio en el C75: frameskip automático anticipado (salta desde 0,92x del tiempo de frame en vez de esperar a ir lento), audio con ajuste de reloj fino de ±0,6% (antes deformaba el tono hasta -16%), remuestreo lineal ligero sin filtro de presencia, buffer de audio menor con modo de baja latencia, una sola conversión de color por frame en el puente y perfiles Rendimiento/Batería con audio del núcleo más ligero. La **v2.4** agrega multijugador con código de sala y contraseña: mismo Wi-Fi sin escribir IP (descubrimiento UDP 47631, jugadores/ping/errores) e internet/VPN con el anfitrión como relay gratis entre invitados y LAN (invitado por IP pública con UDP 7064/47631 reenviados o IP VPN tipo Tailscale); los paquetes NiFi del núcleo se filtran por hash de sala/contraseña. La **v2.3** corrige el sonido (foco de audio, ruta altavoz/auriculares/Bluetooth, reanudar/recrear la pista si el sistema la pausa, audio a 0.5x/2x con tono cambiado y silencio claro a 4x/8x) y el tamaño de pantallas (base horizontal lado a lado que llena el ancho, pellizco y botón hasta 400%, presets doble/lado a lado/grande+pequeña/solo una, guardado por juego y orientación), con la misma firma e instalación encima. La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
+La **v2.6** mejora la página de inicio y la biblioteca: tarjeta Continuar jugando con portada/tiempo/estados/.sav, accesos visibles Recientes, Favoritos, Escanear, Multijugador y Ajustes, búsqueda por nombre o etiqueta, filtros Todos/Recientes/Favoritos/DS/DSi y por etiquetas editables por juego, orden guardado, vista cuadrícula/lista guardada, menú ⋮ visible en cada tarjeta, escaneo de una carpeta y subcarpetas para importar copias .nds/.dsi/.ids o .zip/.rar/.7z sin tocar originales ni duplicar ROM sueltas ya presentes, estados vacío/carga claros y tarjetas por tandas para bibliotecas grandes. El acceso Multijugador abre la sala dentro del último juego. La **v2.5** corrige rendimiento/audio en el C75: frameskip automático anticipado (salta desde 0,92x del tiempo de frame en vez de esperar a ir lento), audio con ajuste de reloj fino de ±0,6% (antes deformaba el tono hasta -16%), remuestreo lineal ligero sin filtro de presencia, buffer de audio menor con modo de baja latencia, una sola conversión de color por frame en el puente y perfiles Rendimiento/Batería con audio del núcleo más ligero. La **v2.4** agrega multijugador con código de sala y contraseña: mismo Wi-Fi sin escribir IP (descubrimiento UDP 47631, jugadores/ping/errores) e internet/VPN con el anfitrión como relay gratis entre invitados y LAN (invitado por IP pública con UDP 7064/47631 reenviados o IP VPN tipo Tailscale); los paquetes NiFi del núcleo se filtran por hash de sala/contraseña. La **v2.3** corrige el sonido (foco de audio, ruta altavoz/auriculares/Bluetooth, reanudar/recrear la pista si el sistema la pausa, audio a 0.5x/2x con tono cambiado y silencio claro a 4x/8x) y el tamaño de pantallas (base horizontal lado a lado que llena el ancho, pellizco y botón hasta 400%, presets doble/lado a lado/grande+pequeña/solo una, guardado por juego y orientación), con la misma firma e instalación encima. La **v2.2** agrega lo demás viable sobre v2.1 con la misma firma e
 instalación encima: MP4 de 10 s (video H.264 sin audio), pantalla
 externa/TV por Presentation API (superior o ambas), escalado de
 presentación 1x/2x/3x, protección por calor/batería con temperatura en
@@ -25,9 +25,13 @@ RetroAchievements (perfil/recientes por API oficial) y editor hex de
   30 segundos en DS (acciones de 2 y 10 segundos).
 - **Trucos Action Replay** por juego: agregar, editar, activar/desactivar y
   borrar códigos con pares hexadecimales validados.
-- **Biblioteca**: portadas automáticas/personalizadas, favoritos, recientes,
-  búsqueda, orden por recientes/nombre/tamaño/favoritos/tiempo jugado,
-  tiempo jugado, estados `x/10`, presencia de `.sav` e información del juego.
+- **Biblioteca**: inicio con Continuar jugando y accesos Recientes/Favoritos/
+  Escanear/Multijugador/Ajustes; portadas automáticas/personalizadas,
+  búsqueda por nombre/etiqueta, filtros DS/DSi/favoritos/recientes/etiquetas,
+  orden por recientes/nombre/tamaño/favoritos/tiempo jugado, vista
+  cuadrícula/lista, menú ⋮ visible, tiempo jugado, estados `x/10`, presencia
+  de `.sav` e información del juego. Escanear una carpeta importa copias y
+  salta ROM sueltas ya presentes.
   Importa `.nds`, `.dsi` e `.ids`, sueltos o dentro de `.zip`, `.rar` y
   `.7z`; si un archivo trae varias ROMs, se agregan todas con límites y
   escritura atómica.

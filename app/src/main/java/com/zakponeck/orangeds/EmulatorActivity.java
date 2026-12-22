@@ -398,6 +398,12 @@ public class EmulatorActivity extends Activity {
         hideSystemBars();
         root.post(this::applyControlLayout);
         startEmu();
+        if (getIntent() != null
+                && getIntent().getBooleanExtra("open_multiplayer", false)) {
+            root.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed()) multiplayerDialog();
+            }, 900);
+        }
     }
 
     @Override public void onBackPressed() {
