@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.Rect;
@@ -54,6 +55,7 @@ import android.view.Display;
 import android.hardware.display.DisplayManager;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -81,7 +83,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.8: editor de controles sin recortes (arrastrar a cualquier punto, pellizco/grupo/botón, opacidad y perfiles por orientación); sobre v2.7 universal; sobre v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -200,10 +202,24 @@ public class EmulatorActivity extends Activity {
     private final float[] screenScale = {1f, 1f};
     private volatile int editScreen = 0;
     private final Object emuLock = new Object();
-    private final java.util.Map<String, View> clusters = new java.util.HashMap<>();
+    private final java.util.Map<String, View> clusters = new java.util.LinkedHashMap<>();
     private final java.util.List<Button> controlButtons = new java.util.ArrayList<>();
-    private int ctrlScale = 1;
+    private final java.util.Map<String, Button> editableButtons = new java.util.LinkedHashMap<>();
+    private final java.util.Map<String, String> buttonCluster = new java.util.HashMap<>();
+    private final java.util.Map<String, String> controlLabels = new java.util.HashMap<>();
+    private FrameLayout rootView;
+    private LinearLayout topBar;
+    private LinearLayout controlsBar;
+    private LinearLayout editorBar;
+    private android.widget.HorizontalScrollView editorScroll;
+    private TextView editorLabel;
+    private Button editorModeBtn;
+    private Button editorProfileBtn;
+    private int ctrlScale = 1; // migración v<=2.7: 0 chico, 1 mediano, 2 grande
     private float ctrlAlpha = 1f;
+    private int ctrlProfile = 1;
+    private boolean editIndividual = false;
+    private String selectedControl = "dpad";
 
     private int inputRate = 32768;
     private double coreFps = 59.826;
@@ -298,9 +314,12 @@ public class EmulatorActivity extends Activity {
         saves.mkdirs();
         saveFile = new File(saves, rom.getName().replaceAll("(?i)\\.(nds|dsi|ids)$", "") + ".sav");
 
-        FrameLayout root = new FrameLayout(this);
+        ControlRoot root = new ControlRoot(this);
+        rootView = root;
         root.setBackgroundColor(Color.rgb(16, 10, 6));
         root.setMotionEventSplittingEnabled(true);
+        root.setClipChildren(false);
+        root.setClipToPadding(false);
 
         gameView = new GameView(this);
         root.addView(gameView, new FrameLayout.LayoutParams(
@@ -308,23 +327,34 @@ public class EmulatorActivity extends Activity {
 
         // Barra superior: L / mic / swap / tapa / macro / menú / R
         LinearLayout top = new LinearLayout(this);
+        topBar = top;
         top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.TOP);
         top.setPadding(dp(8), dp(6), dp(8), 0);
         top.setMotionEventSplittingEnabled(true);
-        Button btnL = btn("L", L, 64, 48); btnL.setTag("L"); clusters.put("L", btnL); top.addView(btnL);
+        top.setClipChildren(false);
+        top.setClipToPadding(false);
+        Button btnL = btn("L", L, 64, 48, "btn_l", "L");
+        registerCluster("L", "Botón L", btnL); top.addView(btnL);
         View spacer = new View(this);
         top.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
-        Button micBtn = btn("🎤", MIC, 48, 48); micBtn.setTag("mic"); clusters.put("mic", micBtn);
+        Button micBtn = btn("🎤", MIC, 48, 48, "btn_mic", "mic");
+        registerCluster("mic", "Micrófono", micBtn);
         micBtn.setContentDescription("Ruido de micrófono (soplido)");
         top.addView(micBtn);
-        Button swapBtn = btn("⇄", SWAP, 48, 48); swapBtn.setTag("swap"); clusters.put("swap", swapBtn);
+        Button swapBtn = btn("⇄", SWAP, 48, 48, "btn_swap", "swap");
+        registerCluster("swap", "Intercambiar pantallas", swapBtn);
         swapBtn.setContentDescription("Intercambiar pantallas");
         top.addView(swapBtn);
-        Button lidBtn = btn("▭", LID, 48, 48); lidBtn.setTag("lid"); clusters.put("lid", lidBtn);
+        Button lidBtn = btn("▭", LID, 48, 48, "btn_lid", "lid");
+        registerCluster("lid", "Tapa", lidBtn);
         lidBtn.setContentDescription("Cerrar tapa (mantener)");
         top.addView(lidBtn);
         Button macroBtn = plainBtn("M▶", 48, 48);
-        macroBtn.setTag("macro"); clusters.put("macro", macroBtn);
+        registerEditableButton("btn_macro", "Macro", macroBtn, "macro");
+        registerCluster("macro", "Macro", macroBtn);
+        macroBtn.setOnTouchListener((v, e) -> editMode
+                ? handleEditTouch("btn_macro", "macro", macroBtn, e) : false);
         macroBtn.setContentDescription("Ejecutar macro");
         macroBtn.setOnClickListener(v -> {
             if (macroRecording) stopMacroRecord();
@@ -333,49 +363,61 @@ public class EmulatorActivity extends Activity {
         top.addView(macroBtn);
         Button menu = plainBtn("⚙", 56, 48);
         menu.setContentDescription("Abrir ajustes del juego");
-        menu.setTag("menu"); clusters.put("menu", menu);
+        registerEditableButton("btn_menu", "Menú ⚙", menu, "menu");
+        registerCluster("menu", "Menú ⚙", menu);
+        menu.setOnTouchListener((v, e) -> editMode
+                ? handleEditTouch("btn_menu", "menu", menu, e) : false);
         menu.setOnClickListener(v -> {
             if (editMode || screenEditMode) finishEdit(); else showSettings();
         });
         top.addView(menu);
         View spacer2 = new View(this);
         top.addView(spacer2, new LinearLayout.LayoutParams(0, 1, 1));
-        Button btnR = btn("R", R, 64, 48); btnR.setTag("R"); clusters.put("R", btnR); top.addView(btnR);
+        Button btnR = btn("R", R, 64, 48, "btn_r", "R");
+        registerCluster("R", "Botón R", btnR); top.addView(btnR);
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         topLp.gravity = Gravity.TOP;
         root.addView(top, topLp);
 
         // Controles inferiores compactos: cruceta | select/start | ABXY
         LinearLayout controls = new LinearLayout(this);
+        controlsBar = controls;
         controls.setOrientation(LinearLayout.HORIZONTAL);
         controls.setGravity(Gravity.BOTTOM);
         controls.setPadding(dp(6), dp(4), dp(6), dp(8));
-        controls.setBackgroundColor(Color.argb(70, 0, 0, 0));
+        // Sin fondo de barra: no tapa la pantalla táctil inferior.
+        controls.setBackgroundColor(Color.TRANSPARENT);
         controls.setMotionEventSplittingEnabled(true);
+        controls.setClipChildren(false);
+        controls.setClipToPadding(false);
 
-        LinearLayout dpadView = dpad(); tagCluster(dpadView, "dpad");
-        clusters.put("dpad", dpadView);
+        LinearLayout dpadView = dpad();
+        registerCluster("dpad", "Cruceta", dpadView);
         controls.addView(dpadView);
         LinearLayout center = new LinearLayout(this);
         center.setOrientation(LinearLayout.VERTICAL);
         center.setGravity(Gravity.CENTER);
         center.setMotionEventSplittingEnabled(true);
-        center.addView(btn("SELECT", SELECT, 84, 48));
+        center.setClipChildren(false);
+        center.setClipToPadding(false);
+        center.addView(btn("SELECT", SELECT, 84, 48, "btn_select", "center"));
         View gap = new View(this);
         center.addView(gap, new LinearLayout.LayoutParams(1, dp(6)));
-        center.addView(btn("START", START, 84, 48));
-        tagCluster(center, "center"); clusters.put("center", center);
+        center.addView(btn("START", START, 84, 48, "btn_start", "center"));
+        registerCluster("center", "SELECT / START", center);
         controls.addView(center, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        LinearLayout abxyView = abxy(); tagCluster(abxyView, "abxy");
-        clusters.put("abxy", abxyView);
+        LinearLayout abxyView = abxy();
+        registerCluster("abxy", "Botones ABXY", abxyView);
         controls.addView(abxyView);
 
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         clp.gravity = Gravity.BOTTOM;
         root.addView(controls, clp);
+        buildEditorBar(root);
+        disableClipping(root);
 
         setContentView(root);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -392,6 +434,15 @@ public class EmulatorActivity extends Activity {
             }
             top.setPadding(dp(8) + left, dp(6) + topInset, dp(8) + right, 0);
             controls.setPadding(dp(6) + left, dp(4), dp(6) + right, dp(8) + bottom);
+            if (editorScroll != null) {
+                FrameLayout.LayoutParams elp =
+                        (FrameLayout.LayoutParams) editorScroll.getLayoutParams();
+                elp.topMargin = dp(58) + topInset;
+                elp.leftMargin = dp(6) + left;
+                elp.rightMargin = dp(6) + right;
+                editorScroll.setLayoutParams(elp);
+            }
+            root.post(this::applyControlLayout);
             return insets;
         });
         root.requestApplyInsets();
@@ -448,6 +499,8 @@ public class EmulatorActivity extends Activity {
         ctrlScale = clampInt(prefs.getInt("ctrl_scale", 1), 0, 2);
         ctrlAlpha = prefs.getFloat("ctrl_alpha", 1f);
         if (!(ctrlAlpha >= 0.3f && ctrlAlpha <= 1f)) ctrlAlpha = 1f;
+        ctrlProfile = clampInt(prefs.getInt("ctrl_profile", 1), 1, 3);
+        editIndividual = prefs.getBoolean("ctrl_edit_individual", false);
         // Núcleo: explícito por juego o defecto del perfil.
         // v2.7: JIT solo en arm64-v8a/x86_64; en 32 bits intérprete.
         jitOn = DeviceCompat.jitAvailable()
@@ -591,9 +644,12 @@ public class EmulatorActivity extends Activity {
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         grid.setMotionEventSplittingEnabled(true);
-        grid.addView(row(null, btn("▲", UP, 44, 42), null));
-        grid.addView(row(btn("◀", LEFT, 44, 42), null, btn("▶", RIGHT, 44, 42)));
-        grid.addView(row(null, btn("▼", DOWN, 44, 42), null));
+        grid.setClipChildren(false);
+        grid.setClipToPadding(false);
+        grid.addView(row(null, btn("▲", UP, 44, 42, "btn_up", "dpad"), null));
+        grid.addView(row(btn("◀", LEFT, 44, 42, "btn_left", "dpad"), null,
+                btn("▶", RIGHT, 44, 42, "btn_right", "dpad")));
+        grid.addView(row(null, btn("▼", DOWN, 44, 42, "btn_down", "dpad"), null));
         return grid;
     }
 
@@ -601,9 +657,12 @@ public class EmulatorActivity extends Activity {
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         grid.setMotionEventSplittingEnabled(true);
-        grid.addView(row(null, btn("X", X, 44, 42), null));
-        grid.addView(row(btn("Y", Y, 44, 42), null, btn("A", A, 44, 42)));
-        grid.addView(row(null, btn("B", B, 44, 42), null));
+        grid.setClipChildren(false);
+        grid.setClipToPadding(false);
+        grid.addView(row(null, btn("X", X, 44, 42, "btn_x", "abxy"), null));
+        grid.addView(row(btn("Y", Y, 44, 42, "btn_y", "abxy"), null,
+                btn("A", A, 44, 42, "btn_a", "abxy")));
+        grid.addView(row(null, btn("B", B, 44, 42, "btn_b", "abxy"), null));
         return grid;
     }
 
@@ -611,6 +670,8 @@ public class EmulatorActivity extends Activity {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setMotionEventSplittingEnabled(true);
+        r.setClipChildren(false);
+        r.setClipToPadding(false);
         r.addView(a != null ? a : emptyCell());
         r.addView(b != null ? b : emptyCell());
         r.addView(c != null ? c : emptyCell());
@@ -657,8 +718,10 @@ public class EmulatorActivity extends Activity {
         return b;
     }
 
-    private Button btn(String label, int id, int wDp, int hDp) {
+    private Button btn(String label, int id, int wDp, int hDp,
+                       String key, String cluster) {
         Button b = plainBtn(label, wDp, hDp);
+        registerEditableButton(key, label, b, cluster);
         b.setFocusable(false);
         String desc;
         switch (id) {
@@ -676,7 +739,7 @@ public class EmulatorActivity extends Activity {
         controlButtons.add(b);
         b.setOnTouchListener((v, e) -> {
             if (screenEditMode) return true;
-            if (editMode) return dragCluster(v, e);
+            if (editMode) return handleEditTouch(key, cluster, b, e);
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
                 v.setPressed(true);
@@ -695,12 +758,31 @@ public class EmulatorActivity extends Activity {
         return b;
     }
 
-    private void tagCluster(View v, String name) {
-        v.setTag(name);
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) tagCluster(g.getChildAt(i), name);
+    private void registerCluster(String key, String label, View view) {
+        clusters.put(key, view);
+        controlLabels.put(key, label);
+        view.setTag(key);
+        if (view instanceof ViewGroup) {
+            ((ViewGroup) view).setClipChildren(false);
+            ((ViewGroup) view).setClipToPadding(false);
         }
+    }
+
+    private void registerEditableButton(String key, String label, Button button,
+                                        String cluster) {
+        editableButtons.put(key, button);
+        buttonCluster.put(key, cluster);
+        controlLabels.put(key, label);
+        button.setTag(key);
+    }
+
+    private void disableClipping(View view) {
+        if (!(view instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) view;
+        group.setClipChildren(false);
+        group.setClipToPadding(false);
+        for (int i = 0; i < group.getChildCount(); i++)
+            disableClipping(group.getChildAt(i));
     }
 
     private String orientKey() {
@@ -708,26 +790,526 @@ public class EmulatorActivity extends Activity {
                 == android.content.res.Configuration.ORIENTATION_LANDSCAPE ? "land" : "port";
     }
 
-    private void applyControlLayout() {
-        float scale = ctrlScale == 0 ? 0.82f : ctrlScale == 2 ? 1.22f : 1f;
-        for (java.util.Map.Entry<String, View> e : clusters.entrySet()) {
-            View v = e.getValue();
-            v.setScaleX(scale); v.setScaleY(scale);
-            v.setAlpha(ctrlAlpha);
-            v.setTranslationX(prefs.getFloat("ctrl_" + orientKey() + "_" + e.getKey() + "_x", 0f));
-            v.setTranslationY(prefs.getFloat("ctrl_" + orientKey() + "_" + e.getKey() + "_y", 0f));
-            clampCluster(v);
+    private String ctrlPrefix() {
+        return "ctrl2_p" + ctrlProfile + "_" + orientKey() + "_";
+    }
+
+    private float legacyGlobalScale() {
+        return ctrlScale == 0 ? 0.82f : ctrlScale == 2 ? 1.22f : 1f;
+    }
+
+    private float globalCtrlScale() {
+        float fallback = ctrlProfile == 1 ? legacyGlobalScale() : 1f;
+        float value = prefs.getFloat(ctrlPrefix() + "global_s", fallback);
+        return value >= 0.45f && value <= 2.6f ? value : fallback;
+    }
+
+    private float globalCtrlAlpha() {
+        float fallback = ctrlProfile == 1 ? ctrlAlpha : 1f;
+        float value = prefs.getFloat(ctrlPrefix() + "global_a", fallback);
+        return value >= 0.25f && value <= 1f ? value : fallback;
+    }
+
+    private float storedScale(String kind, String key) {
+        float value = prefs.getFloat(ctrlPrefix() + kind + "_" + key + "_s", 1f);
+        return value >= 0.4f && value <= 3f ? value : 1f;
+    }
+
+    private float storedAlpha(String kind, String key) {
+        float value = prefs.getFloat(ctrlPrefix() + kind + "_" + key + "_a", 1f);
+        return value >= 0.25f && value <= 1f ? value : 1f;
+    }
+
+    private float storedTranslation(String kind, String key, String axis) {
+        String pref = ctrlPrefix() + kind + "_" + key + "_" + axis;
+        if (prefs.contains(pref)) return prefs.getFloat(pref, 0f);
+        // Migración: posiciones de grupo guardadas hasta v2.7.
+        if (ctrlProfile == 1 && kind.equals("g"))
+            return prefs.getFloat("ctrl_" + orientKey() + "_" + key + "_" + axis, 0f);
+        return 0f;
+    }
+
+    private void saveControlTransform(String kind, String key, View view) {
+        prefs.edit()
+                .putFloat(ctrlPrefix() + kind + "_" + key + "_x", view.getTranslationX())
+                .putFloat(ctrlPrefix() + kind + "_" + key + "_y", view.getTranslationY())
+                .putFloat(ctrlPrefix() + kind + "_" + key + "_s",
+                        kind.equals("g")
+                                ? view.getScaleX() / Math.max(0.01f, globalCtrlScale())
+                                : view.getScaleX())
+                .apply();
+    }
+
+    private Rect visualBounds(View view) {
+        // Rectángulo real en coordenadas de la raíz, con escala del
+        // grupo y del botón, pivote y traducción incluidos. getLocation
+        // no basta: no multiplica la escala del contenedor.
+        RectF rect = new RectF(0, 0, view.getWidth(), view.getHeight());
+        View current = view;
+        while (current != null && current != rootView) {
+            Matrix matrix = new Matrix(current.getMatrix());
+            matrix.postTranslate(current.getLeft(), current.getTop());
+            matrix.mapRect(rect);
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return new Rect(Math.round(rect.left), Math.round(rect.top),
+                Math.round(rect.right), Math.round(rect.bottom));
+    }
+
+    private Rect clusterVisualBounds(String key, View cluster) {
+        Rect bounds = visualBounds(cluster);
+        for (java.util.Map.Entry<String, Button> entry : editableButtons.entrySet()) {
+            if (!key.equals(buttonCluster.get(entry.getKey()))) continue;
+            Rect child = visualBounds(entry.getValue());
+            bounds.union(child);
+        }
+        return bounds;
+    }
+
+    private void capScaleToRoot(View view, Rect bounds) {
+        if (rootView == null || rootView.getWidth() <= 0 || rootView.getHeight() <= 0)
+            return;
+        float availW = Math.max(dp(48), rootView.getWidth() - dp(8));
+        float availH = Math.max(dp(48), rootView.getHeight() - dp(8));
+        float factor = Math.min(1f, Math.min(availW / Math.max(1f, bounds.width()),
+                availH / Math.max(1f, bounds.height())));
+        if (factor < 1f) {
+            view.setScaleX(view.getScaleX() * factor);
+            view.setScaleY(view.getScaleY() * factor);
         }
     }
 
-    private void clampCluster(View v) {
-        int sw = getResources().getDisplayMetrics().widthPixels;
-        int sh = getResources().getDisplayMetrics().heightPixels;
-        int keep = dp(48);
-        float maxTx = Math.max(0, sw - keep);
-        float maxTy = Math.max(0, sh - keep);
-        v.setTranslationX(Math.max(-maxTx, Math.min(maxTx, v.getTranslationX())));
-        v.setTranslationY(Math.max(-maxTy, Math.min(maxTy, v.getTranslationY())));
+    private void clampViewToRoot(View view, Rect bounds, float parentScale) {
+        if (rootView == null || rootView.getWidth() <= 0 || rootView.getHeight() <= 0)
+            return;
+        int margin = dp(4);
+        int dx = 0;
+        int dy = 0;
+        if (bounds.left < margin) dx = margin - bounds.left;
+        else if (bounds.right > rootView.getWidth() - margin)
+            dx = rootView.getWidth() - margin - bounds.right;
+        if (bounds.top < margin) dy = margin - bounds.top;
+        else if (bounds.bottom > rootView.getHeight() - margin)
+            dy = rootView.getHeight() - margin - bounds.bottom;
+        float divisor = Math.max(0.05f, parentScale);
+        if (dx != 0) view.setTranslationX(view.getTranslationX() + dx / divisor);
+        if (dy != 0) view.setTranslationY(view.getTranslationY() + dy / divisor);
+    }
+
+    private void applyControlLayout() {
+        if (rootView != null) disableClipping(rootView);
+        float globalScale = globalCtrlScale();
+        float globalAlpha = globalCtrlAlpha();
+        for (java.util.Map.Entry<String, View> entry : clusters.entrySet()) {
+            String key = entry.getKey();
+            View view = entry.getValue();
+            float scale = globalScale * storedScale("g", key);
+            view.setPivotX(view.getWidth() / 2f);
+            view.setPivotY(view.getHeight() / 2f);
+            view.setScaleX(scale);
+            view.setScaleY(scale);
+            view.setAlpha(Math.max(0.2f, Math.min(1f,
+                    globalAlpha * storedAlpha("g", key))));
+            view.setTranslationX(storedTranslation("g", key, "x"));
+            view.setTranslationY(storedTranslation("g", key, "y"));
+        }
+        for (java.util.Map.Entry<String, Button> entry : editableButtons.entrySet()) {
+            String key = entry.getKey();
+            Button button = entry.getValue();
+            float scale = storedScale("b", key);
+            button.setPivotX(button.getWidth() / 2f);
+            button.setPivotY(button.getHeight() / 2f);
+            button.setScaleX(scale);
+            button.setScaleY(scale);
+            button.setAlpha(Math.max(0.2f, Math.min(1f, storedAlpha("b", key))));
+            button.setTranslationX(storedTranslation("b", key, "x"));
+            button.setTranslationY(storedTranslation("b", key, "y"));
+        }
+        if (rootView == null || rootView.getWidth() <= 0) return;
+        // Primero se limita el tamaño para que quepa completo; después se
+        // mueve el rectángulo visual entero dentro de la pantalla. Así
+        // aumentar ya no recorta/borra parte del control.
+        for (java.util.Map.Entry<String, View> entry : clusters.entrySet()) {
+            capScaleToRoot(entry.getValue(),
+                    clusterVisualBounds(entry.getKey(), entry.getValue()));
+        }
+        for (Button button : editableButtons.values())
+            capScaleToRoot(button, visualBounds(button));
+        for (java.util.Map.Entry<String, Button> entry : editableButtons.entrySet()) {
+            View cluster = clusters.get(buttonCluster.get(entry.getKey()));
+            float parentScale = cluster != null ? cluster.getScaleX() : 1f;
+            clampViewToRoot(entry.getValue(), visualBounds(entry.getValue()), parentScale);
+        }
+        for (java.util.Map.Entry<String, View> entry : clusters.entrySet()) {
+            clampViewToRoot(entry.getValue(),
+                    clusterVisualBounds(entry.getKey(), entry.getValue()), 1f);
+        }
+        updateEditorLabel();
+    }
+
+    private Button editorButton(String text, View.OnClickListener listener) {
+        Button button = plainBtn(text, 52, 48);
+        button.setTextSize(13);
+        button.setMinWidth(dp(48));
+        button.setMinHeight(dp(48));
+        button.setOnClickListener(listener);
+        return button;
+    }
+
+    private void buildEditorBar(FrameLayout root) {
+        editorBar = new LinearLayout(this);
+        editorBar.setOrientation(LinearLayout.HORIZONTAL);
+        editorBar.setGravity(Gravity.CENTER_VERTICAL);
+        editorBar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.argb(225, 32, 20, 12));
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), Color.argb(220, 255, 150, 40));
+        editorBar.setBackground(bg);
+        editorBar.setClipChildren(false);
+        editorBar.setClipToPadding(false);
+        editorBar.setVisibility(View.VISIBLE);
+
+        editorLabel = new TextView(this);
+        editorLabel.setTextColor(Color.WHITE);
+        editorLabel.setTextSize(13);
+        editorLabel.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        editorLabel.setPadding(dp(6), 0, dp(6), 0);
+        editorLabel.setMaxLines(2);
+        editorBar.addView(editorLabel, new LinearLayout.LayoutParams(
+                dp(150), LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        editorModeBtn = editorButton("Grupo", v -> {
+            editIndividual = !editIndividual;
+            prefs.edit().putBoolean("ctrl_edit_individual", editIndividual).apply();
+            if (editIndividual && clusters.containsKey(selectedControl)) {
+                for (java.util.Map.Entry<String, String> e : buttonCluster.entrySet())
+                    if (selectedControl.equals(e.getValue())) {
+                        selectedControl = e.getKey();
+                        break;
+                    }
+            } else if (!editIndividual && buttonCluster.containsKey(selectedControl)) {
+                selectedControl = buttonCluster.get(selectedControl);
+            }
+            updateEditorLabel();
+            highlightSelectedControl();
+        });
+        editorBar.addView(editorModeBtn);
+        editorBar.addView(editorButton("−", v -> resizeSelected(0.9f)));
+        editorBar.addView(editorButton("+", v -> resizeSelected(1.11f)));
+        editorBar.addView(editorButton("◐", v -> cycleSelectedAlpha()));
+        editorProfileBtn = editorButton("P1", v -> {
+            ctrlProfile = ctrlProfile >= 3 ? 1 : ctrlProfile + 1;
+            prefs.edit().putInt("ctrl_profile", ctrlProfile).apply();
+            applyControlLayout();
+            highlightSelectedControl();
+        });
+        editorBar.addView(editorProfileBtn);
+        editorBar.addView(editorButton("↩", v -> resetSelectedControl()));
+        editorBar.addView(editorButton("✓", v -> finishEdit()));
+
+        editorScroll = new android.widget.HorizontalScrollView(this);
+        editorScroll.setHorizontalScrollBarEnabled(false);
+        editorScroll.setClipChildren(false);
+        editorScroll.setClipToPadding(false);
+        editorScroll.setVisibility(View.GONE);
+        editorBar.setVisibility(View.VISIBLE);
+        editorScroll.addView(editorBar, new android.widget.HorizontalScrollView.LayoutParams(
+                android.widget.HorizontalScrollView.LayoutParams.WRAP_CONTENT,
+                android.widget.HorizontalScrollView.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = dp(58);
+        lp.leftMargin = dp(6);
+        lp.rightMargin = dp(6);
+        root.addView(editorScroll, lp);
+    }
+
+    private String selectedKind() {
+        return editIndividual ? "b" : "g";
+    }
+
+    private View selectedView() {
+        if (editIndividual) {
+            Button button = editableButtons.get(selectedControl);
+            if (button != null) return button;
+        }
+        View cluster = clusters.get(selectedControl);
+        if (cluster != null) return cluster;
+        String clusterKey = buttonCluster.get(selectedControl);
+        return clusterKey != null ? clusters.get(clusterKey) : null;
+    }
+
+    private void updateEditorLabel() {
+        if (editorLabel == null) return;
+        String label = controlLabels.get(selectedControl);
+        if (label == null) label = selectedControl;
+        View view = selectedView();
+        float scale = view != null ? view.getScaleX() : 1f;
+        if (!editIndividual) scale /= Math.max(0.01f, globalCtrlScale());
+        editorLabel.setText((editIndividual ? "Botón: " : "Grupo: ") + label
+                + " · " + Math.round(scale * 100) + "% · "
+                + (orientKey().equals("land") ? "horizontal" : "vertical"));
+        if (editorModeBtn != null)
+            editorModeBtn.setText(editIndividual ? "Botón" : "Grupo");
+        if (editorProfileBtn != null)
+            editorProfileBtn.setText("P" + ctrlProfile);
+    }
+
+    private void highlightSelectedControl() {
+        for (View view : clusters.values()) view.setForeground(null);
+        for (Button button : editableButtons.values()) button.setForeground(null);
+        if (!editMode) return;
+        View view = selectedView();
+        if (view == null) return;
+        GradientDrawable outline = new GradientDrawable();
+        outline.setColor(Color.TRANSPARENT);
+        outline.setCornerRadius(dp(14));
+        outline.setStroke(dp(3), Color.rgb(255, 190, 60));
+        view.setForeground(outline);
+        ViewParent parent = view.getParent();
+        if (parent instanceof ViewGroup) ((ViewGroup) parent).bringChildToFront(view);
+        if (editorScroll != null) editorScroll.bringToFront();
+        updateEditorLabel();
+    }
+
+    private void startControlEdit() {
+        editMode = true;
+        clearInputs();
+        if (selectedControl == null || selectedView() == null)
+            selectedControl = editIndividual ? "btn_up" : "dpad";
+        if (editorScroll != null) {
+            editorScroll.setVisibility(View.VISIBLE);
+            editorScroll.bringToFront();
+        }
+        applyControlLayout();
+        highlightSelectedControl();
+        toast("Arrastra a cualquier punto · pellizca para tamaño · ✓ para terminar");
+    }
+
+    private void resizeSelected(float factor) {
+        View view = selectedView();
+        if (view == null) return;
+        String kind = selectedKind();
+        float current = storedScale(kind, selectedControl);
+        float next = Math.max(0.4f, Math.min(3f, current * factor));
+        prefs.edit().putFloat(ctrlPrefix() + kind + "_" + selectedControl + "_s", next)
+                .apply();
+        applyControlLayout();
+        // Guardar la posición ya limitada: el botón completo queda dentro.
+        saveControlTransform(kind, selectedControl, view);
+        highlightSelectedControl();
+    }
+
+    private void cycleSelectedAlpha() {
+        String kind = selectedKind();
+        float current = storedAlpha(kind, selectedControl);
+        float next = current > 0.9f ? 0.85f
+                : current > 0.75f ? 0.7f
+                : current > 0.6f ? 0.55f
+                : current > 0.45f ? 0.4f : 1f;
+        prefs.edit().putFloat(ctrlPrefix() + kind + "_" + selectedControl + "_a", next)
+                .apply();
+        applyControlLayout();
+        highlightSelectedControl();
+        toast("Opacidad " + Math.round(next * 100) + "%");
+    }
+
+    private void resetSelectedControl() {
+        String kind = selectedKind();
+        SharedPreferences.Editor editor = prefs.edit();
+        for (String suffix : new String[]{"_x", "_y", "_s", "_a"})
+            editor.remove(ctrlPrefix() + kind + "_" + selectedControl + suffix);
+        if (ctrlProfile == 1 && kind.equals("g")) {
+            editor.remove("ctrl_" + orientKey() + "_" + selectedControl + "_x");
+            editor.remove("ctrl_" + orientKey() + "_" + selectedControl + "_y");
+        }
+        editor.apply();
+        applyControlLayout();
+        highlightSelectedControl();
+        toast("Restablecido: " + controlLabels.get(selectedControl));
+    }
+
+    private void resetCurrentControlProfile() {
+        String prefix = ctrlPrefix();
+        SharedPreferences.Editor editor = prefs.edit();
+        for (String key : prefs.getAll().keySet())
+            if (key.startsWith(prefix)) editor.remove(key);
+        if (ctrlProfile == 1) {
+            editor.remove("ctrl_scale").remove("ctrl_alpha");
+            for (String key : prefs.getAll().keySet())
+                if (key.startsWith("ctrl_" + orientKey() + "_")) editor.remove(key);
+            ctrlScale = 1;
+            ctrlAlpha = 1f;
+        }
+        editor.apply();
+        applyControlLayout();
+        highlightSelectedControl();
+    }
+
+    // Raíz que entrega toques a botones aunque estén movidos/escalados
+    // fuera de su contenedor original. Sin esto Android deja de tocarlos
+    // al salir de la barra superior/inferior. Multitouch: cada dedo se
+    // asigna a su botón; en editor, dos dedos del mismo grupo/botón
+    // hacen pellizco para cambiar tamaño.
+    private class ControlRoot extends FrameLayout {
+        private final java.util.Map<Integer, String> pointerButtons =
+                new java.util.HashMap<>();
+
+        ControlRoot(Context context) {
+            super(context);
+            setMotionEventSplittingEnabled(true);
+            setClipChildren(false);
+            setClipToPadding(false);
+        }
+
+        private String hitButton(float x, float y) {
+            java.util.List<String> keys =
+                    new java.util.ArrayList<>(editableButtons.keySet());
+            // El seleccionado y los de arriba se prueban primero.
+            java.util.Collections.reverse(keys);
+            if (editableButtons.containsKey(selectedControl)) {
+                keys.remove(selectedControl);
+                keys.add(0, selectedControl);
+            }
+            for (String key : keys) {
+                Button button = editableButtons.get(key);
+                if (button == null || button.getVisibility() != View.VISIBLE) continue;
+                if (visualBounds(button).contains(Math.round(x), Math.round(y)))
+                    return key;
+            }
+            return null;
+        }
+
+        private boolean insideEditorBar(float x, float y) {
+            return editMode && editorScroll != null
+                    && editorScroll.getVisibility() == View.VISIBLE
+                    && x >= editorScroll.getLeft() && x <= editorScroll.getRight()
+                    && y >= editorScroll.getTop() && y <= editorScroll.getBottom();
+        }
+
+        private MotionEvent synthesize(MotionEvent source,
+                                       java.util.List<Integer> pointerIds,
+                                       int action) {
+            int count = pointerIds.size();
+            MotionEvent.PointerProperties[] props =
+                    new MotionEvent.PointerProperties[count];
+            MotionEvent.PointerCoords[] coords =
+                    new MotionEvent.PointerCoords[count];
+            for (int i = 0; i < count; i++) {
+                int index = source.findPointerIndex(pointerIds.get(i));
+                if (index < 0) index = 0;
+                props[i] = new MotionEvent.PointerProperties();
+                source.getPointerProperties(index, props[i]);
+                coords[i] = new MotionEvent.PointerCoords();
+                source.getPointerCoords(index, coords[i]);
+            }
+            return MotionEvent.obtain(source.getDownTime(), source.getEventTime(),
+                    action, count, props, coords, source.getMetaState(),
+                    source.getButtonState(), source.getXPrecision(),
+                    source.getYPrecision(), source.getDeviceId(),
+                    source.getEdgeFlags(), source.getSource(), source.getFlags());
+        }
+
+        private boolean deliver(MotionEvent source, String buttonKey,
+                                java.util.List<Integer> pointerIds, int action) {
+            Button button = editableButtons.get(buttonKey);
+            if (button == null || pointerIds.isEmpty()) return false;
+            MotionEvent event = synthesize(source, pointerIds, action);
+            // Coordenadas locales para que Button reconozca el toque/clic
+            // aunque esté movido a cualquier punto; el editor reconstruye
+            // la posición en raíz sumando el rectángulo visual.
+            Rect bounds = visualBounds(button);
+            event.offsetLocation(-bounds.left, -bounds.top);
+            try {
+                return button.dispatchTouchEvent(event);
+            } finally {
+                event.recycle();
+            }
+        }
+
+        @Override public boolean dispatchTouchEvent(MotionEvent event) {
+            if (screenEditMode) return super.dispatchTouchEvent(event);
+            int action = event.getActionMasked();
+            int actionIndex = event.getActionIndex();
+            int actionPointer = event.getPointerId(actionIndex);
+
+            if (action == MotionEvent.ACTION_DOWN
+                    || action == MotionEvent.ACTION_POINTER_DOWN) {
+                if (insideEditorBar(event.getX(actionIndex), event.getY(actionIndex)))
+                    return super.dispatchTouchEvent(event);
+                String hit = hitButton(event.getX(actionIndex), event.getY(actionIndex));
+                if (hit == null) return super.dispatchTouchEvent(event);
+                pointerButtons.put(actionPointer, hit);
+            } else if (!pointerButtons.containsKey(actionPointer)
+                    && action != MotionEvent.ACTION_MOVE) {
+                return super.dispatchTouchEvent(event);
+            }
+
+            // Agrupar dedos: jugando, por botón; editando grupo, por grupo
+            // para que el pellizco funcione con dos botones del mismo grupo.
+            java.util.Map<String, java.util.List<Integer>> groups =
+                    new java.util.LinkedHashMap<>();
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                int pointerId = event.getPointerId(i);
+                String buttonKey = pointerButtons.get(pointerId);
+                if (buttonKey == null) continue;
+                String groupKey = editMode && !editIndividual
+                        ? buttonCluster.get(buttonKey) : buttonKey;
+                if (groupKey == null) groupKey = buttonKey;
+                java.util.List<Integer> ids = groups.get(groupKey);
+                if (ids == null) {
+                    ids = new java.util.ArrayList<>();
+                    groups.put(groupKey, ids);
+                }
+                ids.add(pointerId);
+            }
+            if (groups.isEmpty()) return super.dispatchTouchEvent(event);
+
+            boolean handled = false;
+            for (java.util.Map.Entry<String, java.util.List<Integer>> entry
+                    : groups.entrySet()) {
+                java.util.List<Integer> ids = entry.getValue();
+                String deliverKey = editMode && !editIndividual
+                        ? pointerButtons.get(ids.get(0)) : entry.getKey();
+                int deliverAction;
+                if (action == MotionEvent.ACTION_MOVE) {
+                    deliverAction = MotionEvent.ACTION_MOVE;
+                } else if (action == MotionEvent.ACTION_CANCEL) {
+                    deliverAction = MotionEvent.ACTION_CANCEL;
+                } else if (ids.contains(actionPointer)) {
+                    int localIndex = ids.indexOf(actionPointer);
+                    if (action == MotionEvent.ACTION_DOWN
+                            || action == MotionEvent.ACTION_POINTER_DOWN) {
+                        deliverAction = ids.size() == 1
+                                ? MotionEvent.ACTION_DOWN
+                                : MotionEvent.ACTION_POINTER_DOWN
+                                        | (localIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                    } else {
+                        deliverAction = ids.size() == 1
+                                ? MotionEvent.ACTION_UP
+                                : MotionEvent.ACTION_POINTER_UP
+                                        | (localIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                    }
+                } else {
+                    // Otro grupo recibió el dedo nuevo/levantado: este sigue
+                    // en movimiento sin saltos.
+                    deliverAction = MotionEvent.ACTION_MOVE;
+                }
+                handled |= deliver(event, deliverKey, ids, deliverAction);
+            }
+
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                pointerButtons.clear();
+            } else if (action == MotionEvent.ACTION_POINTER_UP) {
+                pointerButtons.remove(actionPointer);
+            }
+            return handled || true;
+        }
     }
 
     // ---- Entrada combinada (táctil + mando + ejes + macro + mic real) ----
@@ -796,25 +1378,107 @@ public class EmulatorActivity extends Activity {
     }
 
     private float dragStartRawX, dragStartRawY, dragStartTx, dragStartTy;
-    private boolean dragCluster(View v, MotionEvent e) {
-        Object tag = v.getTag();
-        View cluster = tag != null ? clusters.get(tag.toString()) : null;
-        if (cluster == null) cluster = v;
-        int action = e.getActionMasked();
+    private float pinchStartDist, pinchStartScale, pinchLastCenterX, pinchLastCenterY;
+    private boolean editPinching = false;
+
+    private boolean handleEditTouch(String buttonKey, String clusterKey,
+                                    Button source, MotionEvent event) {
+        String kind = selectedKind();
+        String key = editIndividual ? buttonKey : clusterKey;
+        View target = editIndividual ? source : clusters.get(clusterKey);
+        if (target == null) target = source;
+        int action = event.getActionMasked();
+        Rect sourceBounds = visualBounds(source);
+        java.util.function.IntToDoubleFunction rootX =
+                index -> event.getX(index) + sourceBounds.left;
+        java.util.function.IntToDoubleFunction rootY =
+                index -> event.getY(index) + sourceBounds.top;
+
         if (action == MotionEvent.ACTION_DOWN) {
-            dragStartRawX = e.getRawX(); dragStartRawY = e.getRawY();
-            dragStartTx = cluster.getTranslationX(); dragStartTy = cluster.getTranslationY();
-            cluster.bringToFront();
+            selectedControl = key;
+            editPinching = false;
+            dragStartRawX = (float) rootX.applyAsDouble(0);
+            dragStartRawY = (float) rootY.applyAsDouble(0);
+            dragStartTx = target.getTranslationX();
+            dragStartTy = target.getTranslationY();
+            highlightSelectedControl();
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN
+                && event.getPointerCount() >= 2) {
+            selectedControl = key;
+            editPinching = true;
+            pinchStartDist = Math.max(1f, (float) Math.hypot(
+                    event.getX(0) - event.getX(1), event.getY(0) - event.getY(1)));
+            pinchStartScale = storedScale(kind, key);
+            pinchLastCenterX = (float) ((rootX.applyAsDouble(0)
+                    + rootX.applyAsDouble(1)) / 2.0);
+            pinchLastCenterY = (float) ((rootY.applyAsDouble(0)
+                    + rootY.applyAsDouble(1)) / 2.0);
+            highlightSelectedControl();
         } else if (action == MotionEvent.ACTION_MOVE) {
-            cluster.setTranslationX(dragStartTx + e.getRawX() - dragStartRawX);
-            cluster.setTranslationY(dragStartTy + e.getRawY() - dragStartRawY);
-            clampCluster(cluster);
-        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            String name = tag != null ? tag.toString() : "x";
-            prefs.edit()
-                    .putFloat("ctrl_" + orientKey() + "_" + name + "_x", cluster.getTranslationX())
-                    .putFloat("ctrl_" + orientKey() + "_" + name + "_y", cluster.getTranslationY())
-                    .apply();
+            selectedControl = key;
+            if (editPinching && event.getPointerCount() >= 2) {
+                float dist = Math.max(1f, (float) Math.hypot(
+                        event.getX(0) - event.getX(1), event.getY(0) - event.getY(1)));
+                float next = Math.max(0.4f, Math.min(3f,
+                        pinchStartScale * dist / pinchStartDist));
+                prefs.edit().putFloat(ctrlPrefix() + kind + "_" + key + "_s", next)
+                        .apply();
+                float centerX = (float) ((rootX.applyAsDouble(0)
+                        + rootX.applyAsDouble(1)) / 2.0);
+                float centerY = (float) ((rootY.applyAsDouble(0)
+                        + rootY.applyAsDouble(1)) / 2.0);
+                float parentScale = 1f;
+                if (editIndividual) {
+                    View cluster = clusters.get(clusterKey);
+                    if (cluster != null) parentScale = cluster.getScaleX();
+                }
+                float divisor = Math.max(0.05f, parentScale);
+                target.setTranslationX(target.getTranslationX()
+                        + (centerX - pinchLastCenterX) / divisor);
+                target.setTranslationY(target.getTranslationY()
+                        + (centerY - pinchLastCenterY) / divisor);
+                pinchLastCenterX = centerX;
+                pinchLastCenterY = centerY;
+                // applyControlLayout recarga traducción guardada; guardar
+                // antes para no perder el desplazamiento del pellizco.
+                saveControlTransform(kind, key, target);
+                applyControlLayout();
+            } else if (event.getPointerCount() >= 1) {
+                float parentScale = 1f;
+                if (editIndividual) {
+                    View cluster = clusters.get(clusterKey);
+                    if (cluster != null) parentScale = cluster.getScaleX();
+                }
+                float divisor = Math.max(0.05f, parentScale);
+                target.setTranslationX(dragStartTx
+                        + ((float) rootX.applyAsDouble(0) - dragStartRawX) / divisor);
+                target.setTranslationY(dragStartTy
+                        + ((float) rootY.applyAsDouble(0) - dragStartRawY) / divisor);
+                Rect bounds = editIndividual
+                        ? visualBounds(target) : clusterVisualBounds(key, target);
+                clampViewToRoot(target, bounds, parentScale);
+                updateEditorLabel();
+            }
+        } else if (action == MotionEvent.ACTION_POINTER_UP) {
+            saveControlTransform(kind, key, target);
+            applyControlLayout();
+            editPinching = false;
+            // Reanclar al dedo que queda para que no salte.
+            int remaining = event.getActionIndex() == 0 && event.getPointerCount() > 1
+                    ? 1 : 0;
+            if (remaining < event.getPointerCount()) {
+                dragStartRawX = (float) rootX.applyAsDouble(remaining);
+                dragStartRawY = (float) rootY.applyAsDouble(remaining);
+                dragStartTx = target.getTranslationX();
+                dragStartTy = target.getTranslationY();
+            }
+            highlightSelectedControl();
+        } else if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            saveControlTransform(kind, key, target);
+            applyControlLayout();
+            editPinching = false;
+            highlightSelectedControl();
         }
         return true;
     }
@@ -823,6 +1487,9 @@ public class EmulatorActivity extends Activity {
         boolean wasScreen = screenEditMode;
         editMode = false;
         screenEditMode = false;
+        if (editorScroll != null) editorScroll.setVisibility(View.GONE);
+        highlightSelectedControl();
+        applyControlLayout();
         paused = false;
         clearInputs();
         audioFlushRequested = true;
@@ -879,8 +1546,11 @@ public class EmulatorActivity extends Activity {
 
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
-        applyControlLayout();
         loadScreenLayout();
+        if (rootView != null) rootView.post(() -> {
+            applyControlLayout();
+            highlightSelectedControl();
+        });
         if (gameView != null) gameView.postInvalidate();
     }
 
@@ -3151,6 +3821,7 @@ public class EmulatorActivity extends Activity {
 
         box.addView(sectionLabel("CONTROLES"));
         Button moveBtn = settingsBtn(box, null);
+        Button ctrlProfileBtn = settingsBtn(box, null);
         Button sizeBtn = settingsBtn(box, null);
         Button alphaBtn = settingsBtn(box, null);
         Button resetCtrlBtn = settingsBtn(box, null);
@@ -3211,8 +3882,8 @@ public class EmulatorActivity extends Activity {
         moveTopBtn.setText("🖥 Mover pantalla superior (arrastrar · pellizcar · ⚙ terminar)");
         moveBottomBtn.setText("🖥 Mover pantalla inferior (arrastrar · pellizcar · ⚙ terminar)");
         resetScreenBtn.setText("↩ Restablecer pantallas");
-        moveBtn.setText("✋ Mover botones (arrastrar; ⚙ para terminar)");
-        resetCtrlBtn.setText("↩ Restablecer controles");
+        moveBtn.setText("✋ Editar controles (mover a cualquier punto · pellizcar tamaño)");
+        resetCtrlBtn.setText("↩ Restablecer controles de este perfil/orientación");
         remapBtn.setText("🎮 Remapear mando físico…");
         resetBtn.setText("Reiniciar juego");
         exitBtn.setText("Salir");
@@ -3253,9 +3924,13 @@ public class EmulatorActivity extends Activity {
                     + (batteryTempTenths > 0
                         ? String.format(Locale.US, " (%.1f°C)", batteryTempTenths / 10.0) : "")
                     + (thermalLimited ? " · limitando salto" : ""));
-            sizeBtn.setText("Tamaño de botones: "
-                    + new String[]{"Chico", "Mediano", "Grande"}[ctrlScale]);
-            alphaBtn.setText("Opacidad de botones: " + Math.round(ctrlAlpha * 100) + "%");
+            ctrlProfileBtn.setText("Perfil de controles: " + ctrlProfile + " de 3 · "
+                    + (orientKey().equals("land") ? "horizontal" : "vertical")
+                    + " (cada perfil/orientación guarda lo suyo)");
+            sizeBtn.setText("Tamaño general de botones: "
+                    + Math.round(globalCtrlScale() * 100) + "% (sin recortes)");
+            alphaBtn.setText("Opacidad general de botones: "
+                    + Math.round(globalCtrlAlpha() * 100) + "%");
             vibrationBtn.setText("Vibración al pulsar: " + onOff(vibrationOn));
             turboABtn.setText("Turbo A (mantener = repetir): " + onOff(turboA));
             turboBBtn.setText("Turbo B (mantener = repetir): " + onOff(turboB));
@@ -3407,21 +4082,35 @@ public class EmulatorActivity extends Activity {
             if (!thermalGuard) thermalLimited = false;
             updateBattery(); refresh.run();
         });
+        ctrlProfileBtn.setOnClickListener(v -> {
+            ctrlProfile = ctrlProfile >= 3 ? 1 : ctrlProfile + 1;
+            prefs.edit().putInt("ctrl_profile", ctrlProfile).apply();
+            applyControlLayout(); refresh.run();
+        });
         sizeBtn.setOnClickListener(v -> {
-            ctrlScale = (ctrlScale + 1) % 3;
-            prefs.edit().putInt("ctrl_scale", ctrlScale).apply();
+            float[] sizes = {0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f, 1.75f, 2f};
+            float current = globalCtrlScale();
+            float next = sizes[0];
+            for (float size : sizes)
+                if (current >= size - 0.01f)
+                    next = size == sizes[sizes.length - 1] ? sizes[0]
+                            : sizes[java.util.Arrays.binarySearch(sizes, size) + 1];
+            prefs.edit().putFloat(ctrlPrefix() + "global_s", next).apply();
             applyControlLayout(); refresh.run();
         });
         alphaBtn.setOnClickListener(v -> {
-            ctrlAlpha = ctrlAlpha > 0.85f ? 0.7f : ctrlAlpha > 0.55f ? 0.45f : 1f;
-            prefs.edit().putFloat("ctrl_alpha", ctrlAlpha).apply();
+            float current = globalCtrlAlpha();
+            float next = current > 0.9f ? 0.85f
+                    : current > 0.75f ? 0.7f
+                    : current > 0.6f ? 0.55f
+                    : current > 0.45f ? 0.4f : 1f;
+            prefs.edit().putFloat(ctrlPrefix() + "global_a", next).apply();
             applyControlLayout(); refresh.run();
         });
         resetCtrlBtn.setOnClickListener(v -> {
-            SharedPreferences.Editor e = prefs.edit();
-            for (String k : prefs.getAll().keySet())
-                if (k.startsWith("ctrl_port_") || k.startsWith("ctrl_land_")) e.remove(k);
-            e.apply(); applyControlLayout(); toast("Controles restablecidos");
+            resetCurrentControlProfile();
+            refresh.run();
+            toast("Controles restablecidos (perfil " + ctrlProfile + ")");
         });
         vibrationBtn.setOnClickListener(v -> {
             vibrationOn = !vibrationOn;
@@ -3581,10 +4270,8 @@ public class EmulatorActivity extends Activity {
                 .setPositiveButton("Seguir jugando", null)
                 .create();
         moveBtn.setOnClickListener(v -> {
-            editMode = true;
-            clearInputs();
             dialog.dismiss();
-            toast("Arrastra los botones a tu gusto y toca ⚙ para terminar");
+            startControlEdit();
         });
         java.util.function.IntConsumer startScreenEdit = idx -> {
             if (screenMode != 0) {
@@ -4216,6 +4903,7 @@ public class EmulatorActivity extends Activity {
 
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (screenEditMode) return screenEditTouch(e);
+            if (editMode) return true; // editando controles: no mover el stylus
             Rect r = screenMode == 0 ? screenRectBottom : wholeRect;
             if (r.width() == 0 || r.height() == 0) return true;
             int action = e.getActionMasked();
