@@ -252,12 +252,18 @@ static void video_cb(const void* data, unsigned width, unsigned height, size_t p
     }
     frame_w = width; frame_h = height;
     if (!skip_video) { // frameskip: el núcleo sigue, solo no copiamos
+        // Convertir una sola vez XRGB8888 -> RGBA8888 (memoria Android);
+        // antes se copiaba y luego se convertía al pasar al Bitmap.
         const uint8_t* src = (const uint8_t*)data;
-        if (pitch == (size_t)width * 4) {
-            memcpy(framebuf, src, (size_t)width * height * 4);
-        } else {
-            for (unsigned y = 0; y < height; y++)
-                memcpy(framebuf + (size_t)y * width, src + y * pitch, width * 4);
+        for (unsigned y = 0; y < height; y++) {
+            const uint32_t* __restrict__ in =
+                (const uint32_t*)(src + y * pitch);
+            uint32_t* __restrict__ out = framebuf + (size_t)y * width;
+            for (unsigned x = 0; x < width; x++) {
+                uint32_t px = in[x];
+                out[x] = 0xFF000000u | ((px & 0x000000FFu) << 16) |
+                         (px & 0x0000FF00u) | ((px >> 16) & 0x000000FFu);
+            }
         }
     }
     pthread_mutex_unlock(&frame_lock);
@@ -459,17 +465,7 @@ Java_com_zakponeck_orangeds_Native_copyFrame(JNIEnv* env, jclass clazz, jobject 
         pthread_mutex_unlock(&frame_lock);
         return 0;
     }
-    uint32_t* out = (uint32_t*)dst;
-    for (unsigned y = 0; y < frame_h; y++) {
-        const uint32_t* src = framebuf + (size_t)y * frame_w;
-        uint32_t* row = out + (size_t)y * frame_w;
-        for (unsigned x = 0; x < frame_w; x++) {
-            uint32_t p = src[x]; // XRGB8888 del núcleo
-            // Android ARGB_8888 en memoria es RGBA: hay que intercambiar R/B.
-            row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
-                     (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
-        }
-    }
+    memcpy(dst, framebuf, (size_t)frame_w * frame_h * 4); // ya RGBA
     jint wh = (jint)(frame_w | (frame_h << 16));
     pthread_mutex_unlock(&frame_lock);
     return wh;
@@ -579,11 +575,7 @@ Java_com_zakponeck_orangeds_Native_copyFrameToBitmap(JNIEnv* env, jclass clazz, 
         for (unsigned y = 0; y < h; y++) {
             const uint32_t* __restrict__ src = framebuf + (size_t)y * frame_w;
             uint32_t* __restrict__ row = (uint32_t*)((uint8_t*)pixels + y * info.stride);
-            for (unsigned x = 0; x < w; x++) {
-                uint32_t p = src[x]; // XRGB8888 -> RGBA8888 en memoria Android
-                row[x] = 0xFF000000u | ((p & 0x000000FFu) << 16) |
-                         (p & 0x0000FF00u) | ((p >> 16) & 0x000000FFu);
-            }
+            memcpy(row, src, (size_t)w * 4); // ya RGBA8888
         }
         wh = (jint)(frame_w | (frame_h << 16));
     }

@@ -81,7 +81,7 @@ import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Orange DS v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
+// Orange DS v2.5: rendimiento/audio C75 (frameskip adaptativo anticipado, audio lineal con ajuste fino, menos copias); sobre v2.4: multijugador con código de sala/contraseña, relay del anfitrión e invitado por IP/VPN; sobre v2.3: sonido con foco/ruta y pantallas hasta llenar; sobre v2.2: MP4, TV externa, guardia calor/batería, notas; sobre v2.1: pulido de controles/ajustes/estados sobre v2.0; runtime completo sobre melonDS libretro en renderer
 // software 1x (sin OpenGL ni resolución interna; el filtrado es de
 // pantalla). Perfiles, layouts, DSi con precheck, GBA slot 2, WiFi local,
 // velocidad 0.5-8x, rebobinar, 10 estados con miniatura, captura PNG y
@@ -511,7 +511,7 @@ public class EmulatorActivity extends Activity {
     private String profileAudioInterp() {
         switch (profile) {
             case 2: return "Cubic";
-            case 3: return "None";
+            case 0: case 3: return "None";
             default: return "Linear";
         }
     }
@@ -519,7 +519,7 @@ public class EmulatorActivity extends Activity {
     private String profileAudioBitrate() {
         switch (profile) {
             case 2: return "16-bit";
-            case 3: return "10-bit";
+            case 0: case 3: return "10-bit";
             default: return "Automatic";
         }
     }
@@ -2651,7 +2651,8 @@ public class EmulatorActivity extends Activity {
                             .setSampleRate(OUTPUT_RATE)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(Math.max(minBuf * 2, 65536))
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, 32768))
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
             if (audio.getState() != AudioTrack.STATE_INITIALIZED)
@@ -2835,12 +2836,15 @@ public class EmulatorActivity extends Activity {
             maybeUpdateTvFrame();
             maybeCheckThermal();
 
-            if (!skip) coreNsEma += (coreNs - coreNsEma) * 0.35;
-            if (frameskipMode < 0 && !skip) {
+            // EMA solo con frames pintados (los saltados miden menos) y
+            // reacción anticipada: esperar a 1.15x dejaba la velocidad en
+            // ~85% con audio cortado; desde 0.92x ya se salta 1.
+            if (!skip) coreNsEma += (coreNs - coreNsEma) * 0.25;
+            if (frameskipMode < 0 && !skip && speedFactor == 1) {
                 int max = maxAutoSkip();
-                if (coreNsEma > targetNs * 2.2) skipCountdown = max;
-                else if (coreNsEma > targetNs * 1.6) skipCountdown = Math.min(2, max);
-                else if (coreNsEma > targetNs * 1.15) skipCountdown = Math.min(1, max);
+                if (coreNsEma > targetNs * 1.55) skipCountdown = max;
+                else if (coreNsEma > targetNs * 1.12) skipCountdown = Math.min(2, max);
+                else if (coreNsEma > targetNs * 0.92) skipCountdown = Math.min(1, max);
             }
 
             long now = System.nanoTime();
@@ -2956,29 +2960,28 @@ public class EmulatorActivity extends Activity {
         pendingFrames += inFrames;
 
         double base = (double) inputRate / OUTPUT_RATE * speedFactor;
-        double target = 4800.0;
-        double factor = Math.max(0.84, Math.min(1.06, queued / target));
+        // Ajuste fino de reloj: máximo ±0,6% (antes -16%/+6%, eso
+        // deformaba el tono y sonaba fatal). Si el núcleo va lento, el
+        // frameskip anticipado recupera velocidad; aquí no se estira.
+        double target = 4800.0; // ~100 ms de cola
+        double err = (queued - target) / target;
+        double factor = 1.0 + Math.max(-0.006, Math.min(0.006, err * 0.01));
         double desired = base * factor;
         if (smoothedRatio < 0) smoothedRatio = desired;
-        smoothedRatio += (desired - smoothedRatio) * 0.08;
+        smoothedRatio += (desired - smoothedRatio) * 0.03;
         double ratio = smoothedRatio;
 
         int outFrames = 0;
         int maxOut = out.length / 2;
         while (outFrames < maxOut) {
             int i = (int) resamplePos;
-            if (i + 2 >= pendingFrames) break;
-            double frac = resamplePos - i;
-            int im = Math.max(0, i - 1);
-            double vol = audioVolume;
-            double rawL = cubic(pendingAudio[im * 2], pendingAudio[i * 2],
-                    pendingAudio[i * 2 + 2], pendingAudio[i * 2 + 4], frac);
-            double rawR = cubic(pendingAudio[im * 2 + 1], pendingAudio[i * 2 + 1],
-                    pendingAudio[i * 2 + 3], pendingAudio[i * 2 + 5], frac);
-            presenceLpL += 0.37 * (rawL - presenceLpL);
-            presenceLpR += 0.37 * (rawR - presenceLpR);
-            out[outFrames * 2] = limit((rawL + 0.35 * (rawL - presenceLpL)) * vol);
-            out[outFrames * 2 + 1] = limit((rawR + 0.35 * (rawR - presenceLpR)) * vol);
+            if (i + 1 >= pendingFrames) break;
+            float frac = (float) (resamplePos - i);
+            float vol = audioVolume;
+            int a = pendingAudio[i * 2], b = pendingAudio[i * 2 + 2];
+            int c = pendingAudio[i * 2 + 1], d = pendingAudio[i * 2 + 3];
+            out[outFrames * 2] = limit((a + (b - a) * frac) * vol);
+            out[outFrames * 2 + 1] = limit((c + (d - c) * frac) * vol);
             outFrames++;
             resamplePos += ratio;
         }
@@ -4022,8 +4025,8 @@ public class EmulatorActivity extends Activity {
             int cw = getWidth(), ch = getHeight();
             canvas.drawColor(Color.rgb(16, 10, 6));
             int w = frameW, h = frameH;
-            paint.setFilterBitmap(filter != 0 || presentationScale > 1);
-            paint.setAntiAlias(filter != 0 || presentationScale > 1);
+            paint.setFilterBitmap(filter == 1);
+            paint.setAntiAlias(false);
 
             if (screenMode == 0) {
                 Rect top = panelRect(0, cw, ch, w, h);
