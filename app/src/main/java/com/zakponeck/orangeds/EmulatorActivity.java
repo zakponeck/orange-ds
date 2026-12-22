@@ -36,7 +36,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Locale;
 
-// Orange DS v1.6: pulido de biblioteca/accesibilidad; audio claro de v1.5 (volumen real, presencia en agudos y tono
+// Orange DS v1.7: insets seguros, estados manuales con CRC32 y red de seguridad de audio; audio claro de v1.5 (volumen real, presencia en agudos y tono
 // estable en bajones) sobre el pulido de v1.4 y pantallas de v1.3.
 public class EmulatorActivity extends Activity {
     // IDs libretro joypad
@@ -99,6 +99,7 @@ public class EmulatorActivity extends Activity {
     private volatile int editScreen = 0; // pantalla elegida en edición
     private final Object emuLock = new Object();
     private final java.util.Map<String, View> clusters = new java.util.HashMap<>();
+    private final java.util.List<Button> controlButtons = new java.util.ArrayList<>();
     private int ctrlScale = 1; // 0 chico, 1 mediano, 2 grande
     private float ctrlAlpha = 1f;
 
@@ -216,6 +217,25 @@ public class EmulatorActivity extends Activity {
         root.addView(controls, clp);
 
         setContentView(root);
+        // Insets: si aparecen las barras (gesto/botones), L/⚙/R y los
+        // controles se apartan y siguen tocables; en inmersivo quedan igual.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left, topInset, right, bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars());
+                left = bars.left; topInset = bars.top; right = bars.right; bottom = bars.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                topInset = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottom = insets.getSystemWindowInsetBottom();
+            }
+            top.setPadding(dp(8) + left, dp(6) + topInset, dp(8) + right, 0);
+            controls.setPadding(dp(6) + left, dp(4), dp(6) + right, dp(8) + bottom);
+            return insets;
+        });
+        root.requestApplyInsets();
         hideSystemBars();
         root.post(this::applyControlLayout);
         startEmu();
@@ -296,6 +316,20 @@ public class EmulatorActivity extends Activity {
     private Button btn(String label, int id, int wDp, int hDp) {
         Button b = plainBtn(label, wDp, hDp);
         b.setFocusable(false);
+        String desc;
+        switch (id) {
+            case UP: desc = "Cruceta arriba"; break;
+            case DOWN: desc = "Cruceta abajo"; break;
+            case LEFT: desc = "Cruceta izquierda"; break;
+            case RIGHT: desc = "Cruceta derecha"; break;
+            case L: desc = "Botón L"; break;
+            case R: desc = "Botón R"; break;
+            case SELECT: desc = "Botón SELECT"; break;
+            case START: desc = "Botón START"; break;
+            default: desc = "Botón " + label; break;
+        }
+        b.setContentDescription(desc);
+        controlButtons.add(b);
         b.setOnTouchListener((v, e) -> {
             if (screenEditMode) return true; // en edición de pantalla los botones no juegan
             if (editMode) return dragCluster(v, e);
@@ -355,6 +389,8 @@ public class EmulatorActivity extends Activity {
 
     private void clearInputs() {
         for (int id = 0; id < 16; id++) Native.setButton(id, false);
+        // Ningún botón queda pintado como presionado tras pausa/ajustes.
+        for (Button b : controlButtons) b.setPressed(false);
         Native.setTouch(false, 0, 0);
         if (gameView != null) gameView.touchPointer = -1;
     }
@@ -474,7 +510,10 @@ public class EmulatorActivity extends Activity {
                     if (!coreAlive) throw new Exception("núcleo descargado");
                     byte[] data = Native.serializeState();
                     if (data == null || data.length == 0) throw new Exception("sin datos");
-                    byte[] out = ".autostate".equals(suffix) ? wrapAutoState(data) : data;
+                    // Todos los estados (manuales y automático) llevan
+                    // cabecera + CRC32; los manuales viejos sin cabecera
+                    // se siguen pudiendo cargar (ver loadStateFile).
+                    byte[] out = wrapAutoState(data);
                     File tmp = new File(stateFile(suffix).getAbsolutePath() + ".tmp");
                     try (FileOutputStream os = new FileOutputStream(tmp)) {
                         os.write(out);
@@ -507,6 +546,8 @@ public class EmulatorActivity extends Activity {
     }
 
     private byte[] readAll(File f) throws Exception {
+        if (f.length() <= 0 || f.length() > 64L * 1024 * 1024)
+            throw new Exception("estado fuera de tamaño válido");
         try (FileInputStream in = new FileInputStream(f)) {
             byte[] data = new byte[(int) f.length()];
             int off = 0, n;
@@ -516,12 +557,39 @@ public class EmulatorActivity extends Activity {
         }
     }
 
+    private boolean hasStateMagic(byte[] raw) {
+        if (raw == null || raw.length <= AUTO_MAGIC.length + 16) return false;
+        for (int i = 0; i < AUTO_MAGIC.length; i++)
+            if (raw[i] != AUTO_MAGIC[i]) return false;
+        return true;
+    }
+
+    // Devuelve los datos si cabecera, longitud y CRC32 cuadran; null si no.
+    private byte[] unwrapState(byte[] raw) {
+        if (!hasStateMagic(raw)) return null;
+        int head = AUTO_MAGIC.length + 16;
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(raw);
+        buf.position(AUTO_MAGIC.length);
+        long len = buf.getLong();
+        long crcExpected = buf.getLong();
+        if (len <= 0 || len != raw.length - head) return null;
+        byte[] data = new byte[(int) len];
+        buf.get(data);
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(data);
+        return crc.getValue() == crcExpected ? data : null;
+    }
+
     private boolean loadStateFile(File f) {
         if (!f.exists()) return false;
         synchronized (emuLock) {
             try {
                 if (!coreAlive) return false;
-                byte[] data = readAll(f);
+                byte[] raw = readAll(f);
+                // Nuevo formato con CRC32; el manual antiguo sin cabecera
+                // (v1.6 y anteriores) se acepta tal cual para no perderlo.
+                byte[] data = hasStateMagic(raw) ? unwrapState(raw) : raw;
+                if (data == null) return false;
                 int expected = Native.serializeSize();
                 if (expected > 0 && data.length != expected) return false;
                 return Native.unserializeState(data);
@@ -540,30 +608,15 @@ public class EmulatorActivity extends Activity {
             try {
                 if (!coreAlive) return 0;
                 byte[] raw = readAll(f);
-                int head = AUTO_MAGIC.length + 16;
-                boolean magic = raw.length > head;
-                if (magic) {
-                    for (int i = 0; i < AUTO_MAGIC.length; i++)
-                        if (raw[i] != AUTO_MAGIC[i]) { magic = false; break; }
-                }
-                if (!magic) {
+                if (!hasStateMagic(raw)) {
                     File bak = new File(f.getAbsolutePath() + ".bak");
                     if (bak.exists()) bak.delete();
                     f.renameTo(bak);
                     return -1;
                 }
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(raw);
-                buf.position(AUTO_MAGIC.length);
-                long len = buf.getLong();
-                long crcExpected = buf.getLong();
-                if (len <= 0 || len != raw.length - head) { f.delete(); return -1; }
-                byte[] data = new byte[(int) len];
-                buf.get(data);
-                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-                crc.update(data);
+                byte[] data = unwrapState(raw);
                 int expected = Native.serializeSize();
-                if (crc.getValue() != crcExpected
-                        || (expected > 0 && data.length != expected)) {
+                if (data == null || (expected > 0 && data.length != expected)) {
                     f.delete();
                     return -1;
                 }
@@ -637,7 +690,8 @@ public class EmulatorActivity extends Activity {
         coreFps = Native.getFps();
         if (coreFps <= 0) coreFps = 59.826;
 
-        if (saveFile.exists()) {
+        if (saveFile.exists() && saveFile.length() > 0
+                && saveFile.length() <= 16L * 1024 * 1024) {
             try (FileInputStream in = new FileInputStream(saveFile)) {
                 byte[] data = new byte[(int) saveFile.length()];
                 int off = 0, n;
@@ -669,20 +723,32 @@ public class EmulatorActivity extends Activity {
         short[] discard = new short[8192];
         while (Native.drainAudio(discard) > 0) { /* descartar audio de arranque */ }
 
-        int minBuf = AudioTrack.getMinBufferSize(OUTPUT_RATE, AudioFormat.CHANNEL_OUT_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT);
-        audio = new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                .setAudioFormat(new AudioFormat.Builder()
-                        .setSampleRate(OUTPUT_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(Math.max(minBuf * 2, 65536))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
-        audio.play();
+        // Si el audio del sistema falla al crear la pista, el juego sigue
+        // en silencio en vez de cerrarse al abrir.
+        try {
+            int minBuf = AudioTrack.getMinBufferSize(OUTPUT_RATE,
+                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            audio = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(OUTPUT_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, 65536))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            if (audio.getState() != AudioTrack.STATE_INITIALIZED)
+                throw new IllegalStateException("AudioTrack no inicializado");
+            audio.play();
+        } catch (Exception e) {
+            if (audio != null) {
+                try { audio.release(); } catch (Exception ignored) {}
+                audio = null;
+            }
+            toast("Audio no disponible en este momento: el juego sigue en silencio");
+        }
 
         running = true;
         updateKeepScreenOn();
@@ -1261,7 +1327,7 @@ public class EmulatorActivity extends Activity {
         for (int i = 1; i <= 3; i++) {
             File f = stateFile(".state" + i);
             items[i - 1] = "Estado " + i + (f.exists()
-                    ? " (" + (f.length() / 1024 / 1024) + " MB)" : " (vacío)");
+                    ? " (" + formatSize(f.length()) + ")" : " (vacío)");
         }
         new AlertDialog.Builder(this)
                 .setTitle(saving ? "💾 Guardar estado" : "📂 Cargar estado")
@@ -1276,7 +1342,7 @@ public class EmulatorActivity extends Activity {
                             audioFlushRequested = true;
                             refreshFrameOnce();
                             toast("Estado " + slot + " cargado");
-                        } else toast("No se pudo cargar el estado");
+                        } else toast("No se pudo cargar el estado (vacío, dañado o de otro juego)");
                     }
                 })
                 .show();
@@ -1290,11 +1356,13 @@ public class EmulatorActivity extends Activity {
                 synchronized (bitmapLock) {
                     copy = bitmaps[frontBitmap].copy(Bitmap.Config.ARGB_8888, false);
                 }
+                if (copy == null) throw new Exception("sin imagen");
                 File dir = new File(getFilesDir(), "covers"); dir.mkdirs();
                 File out = new File(dir, romName.replaceAll("(?i)\\.nds$", "") + ".png");
                 File tmp = new File(out.getAbsolutePath() + ".tmp");
                 try (FileOutputStream os = new FileOutputStream(tmp)) {
-                    copy.compress(Bitmap.CompressFormat.PNG, 100, os);
+                    if (!copy.compress(Bitmap.CompressFormat.PNG, 100, os))
+                        throw new Exception("compress");
                 }
                 copy.recycle();
                 if (!tmp.renameTo(out)) { tmp.delete(); throw new Exception("rename"); }
@@ -1385,6 +1453,7 @@ public class EmulatorActivity extends Activity {
 
         GameView(Context context) {
             super(context);
+            setContentDescription("Pantallas del juego; la inferior es táctil (stylus)");
             setBackgroundColor(Color.rgb(16, 10, 6));
             hudPaint.setColor(Color.rgb(140, 255, 140));
             hudPaint.setTextSize(dp(13));
@@ -1466,11 +1535,18 @@ public class EmulatorActivity extends Activity {
                     canvas.drawText(label, r.left + dp(8), r.top + dp(20), hudPaint);
                 }
                 String hint = "Arrastra · pellizca · toca la otra · ⚙ terminar";
+                hudPaint.setTextSize(dp(13));
                 float hw = hudPaint.measureText(hint);
+                float maxHw = Math.max(dp(80), cw - dp(32));
+                if (hw > maxHw) {
+                    hudPaint.setTextSize(dp(13) * maxHw / hw);
+                    hw = hudPaint.measureText(hint);
+                }
                 float hx = Math.max(dp(8), (cw - hw) / 2);
                 RectF hb = new RectF(hx - dp(8), dp(54), hx + hw + dp(8), dp(54) + dp(28));
                 canvas.drawRoundRect(hb, dp(8), dp(8), hudBg);
                 canvas.drawText(hint, hx, dp(54) + dp(20), hudPaint);
+                hudPaint.setTextSize(dp(13));
             }
             if (showFps && !screenEditMode) {
                 String text = hudText;

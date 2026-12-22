@@ -1,6 +1,20 @@
 # Orange DS
 
 Emulador de Nintendo DS para el realme C75 de Brandon, estilo Orange GBA.
+La v1.7 pule fluidez y seguridad sin tocar el núcleo: la biblioteca ya no
+se reconstruye al volver si nada cambió, buscar espera 140 ms entre letras,
+cada portada se decodifica una sola vez aunque se refresque, estados
+vacíos con botón directo (agregar ROM / borrar búsqueda), ajustes por
+juego con el mismo diseño naranja y botones de 48dp, insets reales para
+que la barra de navegación (botones o gestos) no tape biblioteca ni
+controles, importación con botón bloqueado mientras trabaja (sin dobles
+importaciones), tamaños legibles (KB/MB con decimal), estados manuales
+guardados con cabecera + CRC32 como el automático (los antiguos sin
+cabecera se siguen cargando), lectura de estados/.sav con tope de tamaño,
+y si el audio del sistema falla al abrir, el juego sigue en silencio en
+vez de cerrarse. Ningún botón queda pintado como presionado tras pausa
+o ajustes, y cruceta/botones tienen descripción de accesibilidad.
+Instala encima de v1.6 conservando partidas, estados y preferencias.
 La v1.6 pule la biblioteca: título correcto, buscador sin acentos y por palabras en cualquier orden con botón ✕ para borrar, conteo de resultados, portadas decodificadas en segundo plano para que abrir/buscar no congele la interfaz y descripciones de accesibilidad en tarjetas y controles. Conserva el audio de v1.5, que corrige el audio apagado: volumen real 100% por defecto (antes
 todo iba atenuado a 78% con el techo comprimido a ~74%), presencia suave
 en agudos, limitador solo para picos y corrección de tono continua como

@@ -10,12 +10,16 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.GridLayout;
@@ -47,7 +51,7 @@ import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-// Orange DS v1.6: biblioteca pulida (buscador sin acentos, portadas en segundo plano) con portadas, favoritos, recientes, búsqueda
+// Orange DS v1.7: biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes, búsqueda
 // y ajustes por juego. Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md).
 public class MainActivity extends Activity {
     private GridLayout grid;
@@ -65,6 +69,15 @@ public class MainActivity extends Activity {
     private final android.util.LruCache<String, Bitmap> coverCache =
             new android.util.LruCache<>(24);
     private final ExecutorService coverExecutor = Executors.newFixedThreadPool(2);
+    private final java.util.Set<String> coverPending =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final Handler searchHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingSearch;
+    private Runnable pendingCoverRefresh;
+    private Button addButton;
+    private boolean importing = false;
+    private boolean destroyed = false;
+    private String lastRefreshSignature = null;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -77,9 +90,26 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.rgb(24, 16, 10));
         root.setPadding(dp(16), dp(20), dp(16), dp(12));
+        // Insets reales: con navegación por botones o gestos, el crédito y
+        // la biblioteca nunca quedan tapados por la barra del sistema.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left, top, right, bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars());
+                left = bars.left; top = bars.top; right = bars.right; bottom = bars.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottom = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(dp(16) + left, dp(20) + top, dp(16) + right, dp(12) + bottom);
+            return insets;
+        });
 
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS  v1.6");
+        title.setText("🍊 Orange DS  v1.7");
         title.setTextColor(Color.rgb(255, 150, 40));
         title.setTextSize(28);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -96,6 +126,8 @@ public class MainActivity extends Activity {
         search.setTextColor(Color.WHITE);
         search.setHintTextColor(Color.rgb(170, 155, 140));
         search.setSingleLine(true);
+        search.setMinHeight(dp(48));
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         search.setPadding(dp(14), dp(10), dp(14), dp(10));
         GradientDrawable searchBg = new GradientDrawable();
         searchBg.setColor(Color.rgb(43, 30, 20));
@@ -108,7 +140,11 @@ public class MainActivity extends Activity {
                 query = normalize(s.toString()).trim();
                 if (clearSearchButton != null)
                     clearSearchButton.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
-                refresh();
+                // Debounce corto: teclear rápido ya no reconstruye la
+                // biblioteca (ni encola portadas) por cada letra.
+                if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+                pendingSearch = () -> refresh();
+                searchHandler.postDelayed(pendingSearch, 140);
             }
             public void afterTextChanged(Editable s) {}
         });
@@ -124,7 +160,12 @@ public class MainActivity extends Activity {
         clearSearch.setContentDescription("Borrar búsqueda");
         clearSearch.setVisibility(View.GONE);
         styleMainButton(clearSearch);
-        clearSearch.setOnClickListener(v -> search.setText(""));
+        clearSearch.setOnClickListener(v -> {
+            if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+            query = "";
+            search.setText("");
+            refresh();
+        });
         LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(52), dp(48));
         clearLp.setMargins(dp(8), 0, 0, 0);
         searchRow.addView(clearSearch, clearLp);
@@ -134,28 +175,36 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(8), 0, dp(4));
         Button add = new Button(this);
+        addButton = add;
         add.setText("➕ Agregar ROM");
+        add.setContentDescription("Agregar ROM .nds, .zip o .rar a la biblioteca");
         styleMainButton(add);
         add.setOnClickListener(v -> {
+            if (importing) { toast("Ya hay una importación en curso…"); return; }
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
             startActivityForResult(i, 1);
         });
-        row.addView(add, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        addLp.setMargins(0, 0, dp(4), 0);
+        row.addView(add, addLp);
         Button sort = new Button(this);
         styleMainButton(sort);
         Runnable sortLabel = () -> sort.setText("Orden: " + new String[]{
                 "Recientes", "Nombre", "Tamaño", "Favoritos"}[sortMode]);
         sortLabel.run();
+        sort.setContentDescription("Cambiar el orden de la biblioteca");
         sort.setOnClickListener(v -> {
             sortMode = (sortMode + 1) % 4;
             prefs.edit().putInt("sort", sortMode).apply();
             sortLabel.run(); refresh();
         });
-        row.addView(sort, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        sortLp.setMargins(dp(4), 0, 0, 0);
+        row.addView(sort, sortLp);
         root.addView(row);
 
         ScrollView scroll = new ScrollView(this);
@@ -176,17 +225,21 @@ public class MainActivity extends Activity {
         root.addView(credit);
 
         setContentView(root);
+        root.requestApplyInsets();
         refresh();
     }
 
     @Override protected void onDestroy() {
+        destroyed = true;
+        if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+        if (pendingCoverRefresh != null) searchHandler.removeCallbacks(pendingCoverRefresh);
         coverExecutor.shutdownNow();
         super.onDestroy();
     }
 
     @Override protected void onResume() {
         super.onResume();
-        if (grid != null) refresh();
+        if (grid != null) refresh(false);
     }
 
     private int dp(int v) {
@@ -207,7 +260,7 @@ public class MainActivity extends Activity {
 
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
-        if (grid != null) refresh(); // columnas según el nuevo ancho
+        if (grid != null) refresh(false); // columnas según el nuevo ancho
     }
 
     static String baseNameOf(File f) {
@@ -228,10 +281,35 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    private void refresh() {
-        grid.removeAllViews();
+    private void refresh() { refresh(true); }
+
+    // force=false al volver a la biblioteca o girar: si nada cambió
+    // (ROMs, portadas, favoritos, recientes, búsqueda, orden, ancho),
+    // no se reconstruyen tarjetas ni se reencolan portadas.
+    private void refresh(boolean force) {
         File[] files = romsDir.listFiles((d, n) -> n.toLowerCase().endsWith(".nds"));
         if (files == null) files = new File[0];
+        StringBuilder sig = new StringBuilder();
+        sig.append(query).append('|').append(sortMode).append('|')
+                .append(getResources().getDisplayMetrics().widthPixels);
+        java.util.Arrays.sort(files, Comparator.comparing(File::getName));
+        for (File f : files) {
+            sig.append('|').append(f.getName()).append(':').append(f.length())
+                    .append(':').append(f.lastModified())
+                    .append(':').append(prefs.getBoolean("fav_" + f.getName(), false))
+                    .append(':').append(prefs.getLong("played_" + f.getName(), 0));
+        }
+        File[] covers = coversDir.listFiles();
+        if (covers != null) {
+            java.util.Arrays.sort(covers, Comparator.comparing(File::getName));
+            for (File c : covers)
+                sig.append("|c:").append(c.getName()).append(':').append(c.length())
+                        .append(':').append(c.lastModified());
+        }
+        String signature = sig.toString();
+        if (!force && signature.equals(lastRefreshSignature)) return;
+        lastRefreshSignature = signature;
+        grid.removeAllViews();
         List<File> games = new ArrayList<>();
         for (File f : files) {
             if (matchesQuery(f)) games.add(f);
@@ -257,18 +335,41 @@ public class MainActivity extends Activity {
                 ? files.length + (files.length == 1 ? " juego" : " juegos")
                         + " · toca para jugar, toque largo para opciones"
                 : games.size() + " de " + files.length + " juegos para «" + query + "»");
-        if (games.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText(files.length == 0
-                    ? "Todavía no hay ROMs. Toca «➕ Agregar ROM» (.nds, .zip o .rar)."
-                    : "Ningún juego coincide con la búsqueda.");
-            empty.setTextColor(Color.rgb(200, 190, 180));
-            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
-            grid.addView(empty);
-            return;
-        }
         int widthPx = getResources().getDisplayMetrics().widthPixels;
         int cols = Math.max(2, Math.min(5, widthPx / dp(180)));
+        if (games.isEmpty()) {
+            LinearLayout emptyBox = new LinearLayout(this);
+            emptyBox.setOrientation(LinearLayout.VERTICAL);
+            emptyBox.setGravity(Gravity.CENTER_HORIZONTAL);
+            emptyBox.setPadding(dp(8), dp(24), dp(8), dp(24));
+            TextView empty = new TextView(this);
+            empty.setText(files.length == 0
+                    ? "Todavía no hay ROMs en tu biblioteca.\nAgrega un .nds, o un .zip/.rar que lo contenga."
+                    : "Ningún juego coincide con «" + query + "».\nPrueba con menos palabras o borra la búsqueda.");
+            empty.setTextColor(Color.rgb(220, 205, 190));
+            empty.setTextSize(15);
+            empty.setGravity(Gravity.CENTER);
+            emptyBox.addView(empty);
+            final boolean noFiles = files.length == 0;
+            Button emptyAction = new Button(this);
+            emptyAction.setText(noFiles ? "➕ Agregar ROM" : "✕ Borrar búsqueda");
+            styleMainButton(emptyAction);
+            emptyAction.setOnClickListener(v -> {
+                if (noFiles) { if (addButton != null) addButton.performClick(); }
+                else if (clearSearchButton != null) clearSearchButton.performClick();
+            });
+            LinearLayout.LayoutParams eaLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            eaLp.setMargins(0, dp(14), 0, 0);
+            emptyBox.addView(emptyAction, eaLp);
+            GridLayout.LayoutParams emptyLp = new GridLayout.LayoutParams();
+            emptyLp.width = Math.max(dp(200), widthPx - dp(32));
+            emptyLp.columnSpec = GridLayout.spec(0, cols);
+            emptyBox.setLayoutParams(emptyLp);
+            grid.setColumnCount(cols);
+            grid.addView(emptyBox);
+            return;
+        }
         grid.setColumnCount(cols);
         int cardW = (widthPx - dp(32) - cols * dp(8)) / cols;
         for (File f : games) grid.addView(card(f, cardW));
@@ -292,17 +393,42 @@ public class MainActivity extends Activity {
         cover.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        cover.setBackgroundColor(Color.rgb(58, 36, 18));
         cover.setContentDescription("Portada de " + baseNameOf(rom).replace('_', ' '));
         String coverKey = coverKey(rom);
         cover.setTag(coverKey);
         Bitmap bmp = coverCache.get(coverKey);
         if (bmp != null) cover.setImageBitmap(bmp);
-        else coverExecutor.execute(() -> {
-            Bitmap loaded = loadCover(rom);
-            if (loaded != null) runOnUiThread(() -> {
-                if (coverKey.equals(cover.getTag())) cover.setImageBitmap(loaded);
-            });
-        });
+        else if (coverPending.add(coverKey)) {
+            // Una sola decodificación por portada aunque se refresque la
+            // biblioteca varias veces mientras carga.
+            try {
+                coverExecutor.execute(() -> {
+                    try {
+                        Bitmap loaded = loadCover(rom);
+                        if (loaded != null && !destroyed) runOnUiThread(() -> {
+                            if (destroyed || isFinishing()) return;
+                            if (coverKey.equals(cover.getTag())
+                                    && cover.isAttachedToWindow()) {
+                                cover.setImageBitmap(loaded);
+                            } else {
+                                // La tarjeta se reconstruyó mientras cargaba:
+                                // un refresco coalescido (ya en caché) la pinta
+                                // sin reconstruir por cada portada.
+                                if (pendingCoverRefresh != null)
+                                    searchHandler.removeCallbacks(pendingCoverRefresh);
+                                pendingCoverRefresh = () -> refresh();
+                                searchHandler.postDelayed(pendingCoverRefresh, 250);
+                            }
+                        });
+                    } finally {
+                        coverPending.remove(coverKey);
+                    }
+                });
+            } catch (Exception e) {
+                coverPending.remove(coverKey);
+            }
+        }
         card.addView(cover);
 
         boolean fav = prefs.getBoolean("fav_" + rom.getName(), false);
@@ -317,7 +443,7 @@ public class MainActivity extends Activity {
 
         TextView info = new TextView(this);
         long played = prefs.getLong("played_" + rom.getName(), 0);
-        info.setText((rom.length() / 1024 / 1024) + " MB"
+        info.setText(formatSize(rom.length()) + ""
                 + (played > 0 ? " · jugado" : " · nuevo"));
         info.setTextColor(Color.rgb(190, 175, 160));
         info.setTextSize(11);
@@ -366,8 +492,14 @@ public class MainActivity extends Activity {
                             break;
                         case 3: {
                             File c = new File(coversDir, base + ".png");
-                            if (c.exists()) c.delete();
-                            refresh(); toast("Portada automática restaurada");
+                            if (!c.exists()) {
+                                toast("Ya usa la portada automática (icono del juego)");
+                            } else if (c.delete()) {
+                                coverCache.evictAll();
+                                refresh(); toast("Portada automática restaurada");
+                            } else {
+                                toast("No se pudo quitar la portada personalizada");
+                            }
                             break;
                         }
                         case 4: gameSettings(rom); break;
@@ -378,7 +510,8 @@ public class MainActivity extends Activity {
                                     .setMessage("¿Borrar «" + rom.getName()
                                             + "» de la biblioteca? Tu partida .sav se conserva.")
                                     .setPositiveButton("Borrar", (dd, w) -> {
-                                        if (rom.delete()) { toast("ROM borrada"); refresh(); }
+                                        if (rom.delete()) { toast("ROM borrada; tu .sav se conserva"); refresh(); }
+                                        else toast("No se pudo borrar la ROM");
                                     })
                                     .setNegativeButton("Cancelar", null)
                                     .show();
@@ -401,9 +534,20 @@ public class MainActivity extends Activity {
         Button smoothBtn = new Button(this);
         Button clearBtn = new Button(this);
         clearBtn.setText("Usar ajustes generales (borrar los de este juego)");
+        for (Button b : new Button[]{profileBtn, skipBtn, layoutBtn, audioBtn, smoothBtn, clearBtn}) {
+            styleMainButton(b);
+            b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            b.setPadding(dp(14), dp(10), dp(14), dp(10));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            blp.setMargins(0, dp(3), 0, dp(3));
+            b.setLayoutParams(blp);
+        }
         Runnable refreshLabels = () -> {
-            profileBtn.setText("Perfil: " + new String[]{"Rendimiento", "Equilibrado", "Calidad"}
-                    [prefs.getInt(p + "profile", prefs.getInt("profile", 0))]);
+            int prof = Math.max(0, Math.min(2,
+                    prefs.getInt(p + "profile", prefs.getInt("profile", 0))));
+            profileBtn.setText("Perfil: " + new String[]{"Rendimiento", "Equilibrado", "Calidad"}[prof]);
             int fs = prefs.getInt(p + "frameskip", prefs.getInt("frameskip", -1));
             skipBtn.setText("Frameskip: " + (fs < 0 ? "Automático" : fs == 0 ? "Sin saltos" : fs));
             layoutBtn.setText("Pantallas: " + (prefs.getInt(p + "layout", 0) == 0
@@ -415,7 +559,8 @@ public class MainActivity extends Activity {
         };
         refreshLabels.run();
         profileBtn.setOnClickListener(v -> {
-            int cur = prefs.getInt(p + "profile", prefs.getInt("profile", 0));
+            int cur = Math.max(0, Math.min(2,
+                    prefs.getInt(p + "profile", prefs.getInt("profile", 0))));
             prefs.edit().putInt(p + "profile", (cur + 1) % 3).apply(); refreshLabels.run();
         });
         skipBtn.setOnClickListener(v -> {
@@ -470,12 +615,27 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle(base.replace('_', ' '))
                 .setMessage("Archivo: " + rom.getName()
-                        + "\nTamaño: " + (rom.length() / 1024 / 1024) + " MB" + code
+                        + "\nTamaño: " + formatSize(rom.length()) + code
                         + "\nPartida guardada: " + (sav.exists()
-                            ? (sav.length() / 1024) + " KB" : "todavía no")
+                            ? formatSize(sav.length()) : "todavía no")
                         + "\nEstados guardados: " + stateCount + " de 3")
                 .setPositiveButton("Cerrar", null)
                 .show();
+    }
+
+    static String formatSize(long bytes) {
+        if (bytes >= 1024L * 1024L)
+            return String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
+        if (bytes >= 1024L) return Math.max(1, bytes / 1024) + " KB";
+        return bytes + " B";
+    }
+
+    private void setImporting(boolean busy) {
+        importing = busy;
+        if (addButton != null) {
+            addButton.setEnabled(!busy);
+            addButton.setText(busy ? "⏳ Importando…" : "➕ Agregar ROM");
+        }
     }
 
     /** Portada: imagen elegida > captura del juego > icono interno de la ROM. */
@@ -567,8 +727,10 @@ public class MainActivity extends Activity {
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (req == 2 && pendingCoverRom != null) {
+            if (importing) { toast("Ya hay una importación en curso…"); return; }
             final String romName = pendingCoverRom;
             pendingCoverRom = null;
+            setImporting(true);
             new Thread(() -> {
                 String msg;
                 try {
@@ -594,7 +756,7 @@ public class MainActivity extends Activity {
                     msg = "No se pudo poner la portada";
                 }
                 final String m = msg;
-                runOnUiThread(() -> { toast(m); refresh(); });
+                runOnUiThread(() -> { setImporting(false); toast(m); refresh(); });
             }, "cover").start();
             return;
         }
@@ -611,7 +773,9 @@ public class MainActivity extends Activity {
             toast("Ese archivo no es .nds, .zip ni .rar");
             return;
         }
+        if (importing) { toast("Ya hay una importación en curso…"); return; }
         final String fileName = name;
+        setImporting(true);
         toast(lower.endsWith(".nds") ? "Copiando ROM…" : "Descomprimiendo " + fileName + "…");
         new Thread(() -> {
             String msg;
@@ -624,7 +788,7 @@ public class MainActivity extends Activity {
                 msg = "No se pudo importar: " + friendlyError(e, fileName);
             }
             final String m = msg;
-            runOnUiThread(() -> { toast(m); refresh(); });
+            runOnUiThread(() -> { setImporting(false); toast(m); refresh(); });
         }, "import-rom").start();
     }
 
