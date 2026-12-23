@@ -545,7 +545,7 @@ public class MainActivity extends Activity {
             setDrawerOpen(false, false);
             startScanFolder();
         });
-        quickAction(drawerBox, "👥  Multijugador", v -> {
+        quickAction(drawerBox, "👥  Multijugador (sala con código)", v -> {
             setDrawerOpen(false, false);
             openMultiplayerHome();
         });

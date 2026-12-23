@@ -330,6 +330,10 @@ public class EmulatorActivity extends Activity {
         gamePrefix = "game_" + romName + "_";
         loadPrefs();
         multiplayerRoom = new MultiplayerRoom(romName);
+        try {
+            MultiplayerRoom.appVersion = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {}
         loadScreenLayout();
         for (Bitmap b : bitmaps) { b.setHasAlpha(false); b.eraseColor(theme.gameBg); }
 
@@ -3131,12 +3135,10 @@ public class EmulatorActivity extends Activity {
 
     private void shareRoomInvite() {
         if (multiplayerRoom == null || !multiplayerRoom.isActive()) {
-            toast("Primero crea o únete a una sala WiFi");
+            toast("Primero crea o únete a una sala");
             return;
         }
-        String text = "Orange DS · sala " + multiplayerRoom.code()
-                + "\nIP local: " + MultiplayerRoom.localIp()
-                + "\nMismo WiFi y mismo juego: Multijugador con código de sala.";
+        String text = multiplayerRoom.inviteText();
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
         send.putExtra(Intent.EXTRA_TEXT, text);
@@ -3442,7 +3444,9 @@ public class EmulatorActivity extends Activity {
         TextView intro = new TextView(this);
         intro.setText("Mismo Wi-Fi: uno crea la sala y el otro se une con el código, "
                 + "sin IP. Internet/VPN: el invitado pone la IP pública o VPN "
-                + "del anfitrión. Luego entren al multijugador dentro del juego.");
+                + "del anfitrión. ¿Te mandaron una invitación? Pégala completa "
+                + "en el campo de código y se rellena sola. Luego entren al "
+                + "multijugador dentro del juego.");
         intro.setTextColor(theme.textMuted);
         intro.setTextSize(14);
         intro.setLineSpacing(0, 1.2f);
@@ -3492,6 +3496,21 @@ public class EmulatorActivity extends Activity {
             status.setText(multiplayerRoom.statusText());
         });
         leave.setText("🚪 Salir de la sala");
+        Button shareInvite = settingsBtn(box, v -> shareRoomInvite());
+        shareInvite.setText("📤 Compartir invitación (código + IP)");
+        Button copyInvite = settingsBtn(box, v -> {
+            if (!multiplayerRoom.isActive()) {
+                toast("Primero crea o únete a una sala"); return;
+            }
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(android.content.ClipData
+                    .newPlainText("Orange DS", multiplayerRoom.inviteText()));
+            toast("Invitación copiada: pégala donde quieras");
+        });
+        copyInvite.setText("📋 Copiar invitación");
+        Button diag = settingsBtn(box, v -> netDiagDialog());
+        diag.setText("🩺 Diagnóstico NAT/CGNAT/VPN");
         box.addView(status);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
@@ -3510,9 +3529,21 @@ public class EmulatorActivity extends Activity {
 
     private void startRoom(MultiplayerRoom.Role role, EditText name, EditText code,
                            EditText pass, EditText peer, TextView status) {
-        String roomCode = MultiplayerRoom.normalizeCode(code.getText().toString());
+        String codeRaw = code.getText().toString();
+        String pastedCode = MultiplayerRoom.extractCode(codeRaw);
+        String roomCode = pastedCode.isEmpty()
+                ? MultiplayerRoom.normalizeCode(codeRaw) : pastedCode;
         String password = pass.getText().toString();
         String peerText = peer.getText().toString().trim();
+        if (peerText.isEmpty()) {
+            String pastedIp = MultiplayerRoom.extractIp(codeRaw);
+            if (!pastedIp.isEmpty()) { peerText = pastedIp; peer.setText(pastedIp); }
+        }
+        if (password.isEmpty()) {
+            java.util.regex.Matcher pm = java.util.regex.Pattern
+                    .compile("Contraseña\\s*:\\s*(\\S+)").matcher(codeRaw);
+            if (pm.find()) { password = pm.group(1); pass.setText(password); }
+        }
         String player = name.getText().toString().trim();
         if (!MultiplayerRoom.validCode(roomCode)) {
             status.setText("⚠ Código inválido: usa ODS-XXXXXX.");
@@ -3523,24 +3554,26 @@ public class EmulatorActivity extends Activity {
             return;
         }
         code.setText(roomCode);
+        final String passwordF = password;
+        final String peerTextF = peerText;
         status.setText("Preparando sala " + roomCode + "…");
         new Thread(() -> {
             String peerIp = "";
-            if (!peerText.isEmpty()
+            if (!peerTextF.isEmpty()
                     && (role == MultiplayerRoom.Role.GUEST_NET
                     || role == MultiplayerRoom.Role.HOST_NET)) {
                 try {
-                    peerIp = java.net.InetAddress.getByName(peerText).getHostAddress();
+                    peerIp = java.net.InetAddress.getByName(peerTextF).getHostAddress();
                 } catch (Exception e) {
                     runOnUiThread(() -> status.setText(
-                            "⚠ IP/host no válido: " + peerText));
+                            "⚠ IP/host no válido: " + peerTextF));
                     return;
                 }
             }
             final String resolvedPeer = peerIp;
             runOnUiThread(() -> {
-                String err = multiplayerRoom.start(role, roomCode, password,
-                        peerText, player);
+                String err = multiplayerRoom.start(role, roomCode, passwordF,
+                        peerTextF, player);
                 if (err != null) {
                     status.setText("⚠ " + err);
                     return;
@@ -3549,13 +3582,13 @@ public class EmulatorActivity extends Activity {
                         : role == MultiplayerRoom.Role.GUEST_NET ? 3 : 2;
                 Native.setMultiplayerRoom(
                         MultiplayerRoom.roomHashHex(roomCode),
-                        MultiplayerRoom.passHashHex(roomCode, password),
+                        MultiplayerRoom.passHashHex(roomCode, passwordF),
                         nativeMode, resolvedPeer);
                 wifiLocal = true;
                 prefs.edit().putBoolean(gamePrefix + "wifi_local", true)
                         .putString("mp_code", roomCode)
                         .putString("mp_name", player.isEmpty() ? "Brandon" : player)
-                        .putString("mp_peer", peerText)
+                        .putString("mp_peer", peerTextF)
                         .apply();
                 applyWifiLock();
                 status.setText(multiplayerRoom.statusText());

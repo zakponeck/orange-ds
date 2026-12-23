@@ -18,7 +18,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
-// Sala multijugador Orange DS (v2.4).
+// Sala multijugador Orange DS (v2.4; v2.19: invitación completa,
+// reconexión automática con conteo, aviso de juego/versión distinta,
+// jugadores con tiempo sin señal y pegado de invitación).
 //
 // Canal de control UDP 47631: descubrimiento en el mismo Wi-Fi sin
 // escribir IP, contraseña por hash, lista de jugadores, ping y errores
@@ -62,6 +64,12 @@ public final class MultiplayerRoom {
     private volatile long startedMs = 0;
     private volatile long lastHostSeenMs = 0;
     private volatile long hostRttMs = -1;
+    private volatile String password = "";
+    private volatile String peerGame = "";
+    private volatile String peerVersion = "";
+    private volatile int reconnects = 0;
+    private volatile boolean wasConnected = false;
+    public static volatile String appVersion = "";
     private DatagramSocket socket;
     private Thread thread;
     private long seq = 0;
@@ -129,6 +137,8 @@ public final class MultiplayerRoom {
         role = newRole;
         code = c;
         passHash = fullPassHash(c, password);
+        this.password = password == null ? "" : password;
+        peerGame = ""; peerVersion = ""; reconnects = 0; wasConnected = false;
         peerHost = peer == null ? "" : peer.trim();
         playerName = (name == null || name.trim().isEmpty())
                 ? "Brandon" : name.trim().substring(0, Math.min(24, name.trim().length()));
@@ -215,7 +225,8 @@ public final class MultiplayerRoom {
         if (s == null || dst == null || !running) return;
         String msg = "ODS1|" + type + "|" + code + "|" + passHash + "|" + ownId
                 + "|" + enc(playerName) + "|" + enc(gameName) + "|" + (++seq)
-                + "|" + System.currentTimeMillis() + "|" + enc(extra == null ? "" : extra);
+                + "|" + System.currentTimeMillis() + "|" + enc(extra == null ? "" : extra)
+                + "|" + enc(appVersion);
         byte[] data = msg.getBytes(StandardCharsets.UTF_8);
         try {
             s.send(new DatagramPacket(data, data.length, dst, CONTROL_PORT));
@@ -274,6 +285,16 @@ public final class MultiplayerRoom {
                 if (!isHost() && now - lastHello >= 2000) {
                     lastHello = now;
                     sendControl("HELLO", broadcastOrPeer(), "");
+                    if (wasConnected && lastHostSeenMs > 0
+                            && now - lastHostSeenMs > 8000
+                            && !"Reconectando…".equals(state)) {
+                        state = "Reconectando…";
+                        reconnects++;
+                        setError("Se perdió la señal del anfitrión; "
+                                + "reintentando solo cada 2 s (intento "
+                                + reconnects + "). No cierres la sala.");
+                        notifyStatus();
+                    }
                     if (lastHostSeenMs == 0 && now - startedMs > 10000) {
                         state = "Sin respuesta todavía";
                         setError(isLan()
@@ -347,6 +368,9 @@ public final class MultiplayerRoom {
         if (ownId.equals(id)) return;
         String name = dec(f[5]);
         String extra = dec(f[9]);
+        String theirGame = dec(f[6]);
+        if (!theirGame.isEmpty()) peerGame = theirGame;
+        if (f.length > 10 && !dec(f[10]).isEmpty()) peerVersion = dec(f[10]);
         InetAddress from = packet.getAddress();
         long now = System.currentTimeMillis();
         if (!code.equals(room)) return;
@@ -389,6 +413,7 @@ public final class MultiplayerRoom {
                     lastHostSeenMs = now;
                     peerAddr = from;
                     state = "Conectado a la sala";
+                    wasConnected = true;
                     lastError = "";
                     applyRemoteList(extra, now);
                     notifyStatus();
@@ -412,6 +437,7 @@ public final class MultiplayerRoom {
                     lastHostSeenMs = now;
                     if (rtt >= 0) hostRttMs = rtt;
                     if (!"Conectado a la sala".equals(state)) state = "Conectado a la sala";
+                    wasConnected = true;
                     lastError = "";
                 }
                 notifyStatus();
@@ -542,6 +568,58 @@ public final class MultiplayerRoom {
         }
     }
 
+    public boolean hasPassword() { return !password.isEmpty(); }
+    public String gameName() { return gameName; }
+
+    /** Invitación lista para WhatsApp: código, IP y cómo entrar. */
+    public String inviteText() {
+        if (!isActive()) return "";
+        StringBuilder b = new StringBuilder();
+        b.append("🎮 Orange DS · Multijugador\n");
+        b.append("Juego: ").append(gameName.isEmpty() ? "(el mismo en ambos)" : gameName).append("\n");
+        b.append("Sala: ").append(code).append("\n");
+        if (!password.isEmpty())
+            b.append("Contraseña: ").append(password).append("\n");
+        if (isLan()) {
+            b.append("Modo: mismo Wi-Fi (sin IP)\n");
+            b.append("Mi IP local: ").append(localIp()).append("\n");
+            b.append("Entra en: abre el mismo juego → 👥 Multijugador → "
+                    + "«Unirme en este Wi-Fi con el código».");
+        } else {
+            b.append("Modo: internet/VPN, yo soy el anfitrión (relay)\n");
+            if (!publicIp.isEmpty())
+                b.append("Mi IP pública: ").append(publicIp).append("\n");
+            b.append("Mi IP local/VPN: ").append(localIp()).append("\n");
+            b.append("Entra en: abre el mismo juego → 👥 Multijugador → "
+                    + "«Unirme por IP internet/VPN» y pon mi IP VPN "
+                    + "(Tailscale) o pública. Sin VPN, mi router debe "
+                    + "reenviar UDP " + GAME_PORT + " y " + CONTROL_PORT + ".");
+        }
+        b.append("\nAmbos con la misma versión de Orange DS. "
+                + "No es Nintendo WFC.");
+        return b.toString();
+    }
+
+    /** Extrae ODS-XXXXXX de un texto pegado (invitación completa). */
+    public static String extractCode(String text) {
+        if (text == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("ODS-[A-Za-z0-9]{6}").matcher(text);
+        return m.find() ? normalizeCode(m.group()) : "";
+    }
+
+    /** Extrae la primera IP del anfitrión de una invitación pegada. */
+    public static String extractIp(String text) {
+        if (text == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?:pública|VPN|local)\\s*:\\s*(\\d{1,3}(?:\\.\\d{1,3}){3})")
+                .matcher(text);
+        if (m.find()) return m.group(1);
+        m = java.util.regex.Pattern
+                .compile("\\b(\\d{1,3}(?:\\.\\d{1,3}){3})\\b").matcher(text);
+        return m.find() ? m.group(1) : "";
+    }
+
     public String statusText() {
         if (!isActive()) return "Sin sala activa.";
         StringBuilder b = new StringBuilder();
@@ -565,8 +643,27 @@ public final class MultiplayerRoom {
                         .append(p.host ? " (anfitrión)" : "")
                         .append(" · ").append(p.ip);
                 if (p.rttMs >= 0) b.append(" · ").append(p.rttMs).append(" ms");
+                long silent = (System.currentTimeMillis() - p.lastSeenMs) / 1000;
+                if (silent >= 5) b.append(" · sin señal ").append(silent).append(" s");
             }
         }
+        long nowMs = System.currentTimeMillis();
+        if (!isHost() && lastHostSeenMs > 0)
+            b.append("\nSeñal del anfitrión: hace ")
+                    .append(Math.max(0, (nowMs - lastHostSeenMs) / 1000))
+                    .append(" s");
+        if (reconnects > 0)
+            b.append("\nReconexiones: ").append(reconnects);
+        if (!peerGame.isEmpty() && !gameName.isEmpty()
+                && !peerGame.equalsIgnoreCase(gameName))
+            b.append("\n⚠ El otro jugador abrió «").append(peerGame)
+                    .append("» y tú «").append(gameName)
+                    .append("»: deben abrir el mismo juego.");
+        if (!peerVersion.isEmpty() && !appVersion.isEmpty()
+                && !peerVersion.equals(appVersion))
+            b.append("\n⚠ Versiones distintas: tú v").append(appVersion)
+                    .append(", el otro v").append(peerVersion)
+                    .append(". Actualicen a la misma.");
         if (!lastError.isEmpty())
             b.append("\n⚠ ").append(lastError);
         if (isHost() && !isLan())
