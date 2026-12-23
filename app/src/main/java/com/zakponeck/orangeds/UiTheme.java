@@ -11,7 +11,8 @@ import android.graphics.Color;
 // sistema conservan el estilo naranja de styles.xml.
 final class UiTheme {
     static final String[] NAMES = {
-            "Naranja", "Medianoche", "Bosque", "Uva"};
+            "Naranja", "Medianoche", "Bosque", "Uva", "Cereza", "Océano",
+            "Carbón AMOLED", "Rosa"};
 
     final int index;
     final int bg;         // fondo de biblioteca
@@ -70,6 +71,38 @@ final class UiTheme {
                         Color.rgb(186, 140, 255), Color.rgb(222, 200, 255),
                         Color.rgb(218, 206, 234), Color.rgb(172, 156, 196),
                         Color.rgb(26, 12, 44));
+            case 4: // Cereza: vino oscuro, acento rojo rosado
+                return new UiTheme(4,
+                        Color.rgb(26, 10, 14), Color.rgb(16, 6, 9),
+                        Color.rgb(46, 20, 28), Color.rgb(60, 26, 36),
+                        Color.rgb(76, 32, 44), Color.rgb(58, 26, 36),
+                        Color.rgb(255, 110, 140), Color.rgb(255, 180, 198),
+                        Color.rgb(232, 208, 214), Color.rgb(186, 152, 160),
+                        Color.rgb(40, 8, 16));
+            case 5: // Océano: petróleo, acento turquesa
+                return new UiTheme(5,
+                        Color.rgb(6, 22, 26), Color.rgb(4, 14, 17),
+                        Color.rgb(14, 40, 46), Color.rgb(20, 54, 60),
+                        Color.rgb(26, 68, 76), Color.rgb(20, 52, 58),
+                        Color.rgb(64, 224, 208), Color.rgb(170, 245, 238),
+                        Color.rgb(204, 232, 230), Color.rgb(150, 188, 186),
+                        Color.rgb(4, 34, 32));
+            case 6: // Carbón AMOLED: negro puro, acento ámbar
+                return new UiTheme(6,
+                        Color.rgb(0, 0, 0), Color.rgb(0, 0, 0),
+                        Color.rgb(18, 18, 18), Color.rgb(28, 28, 28),
+                        Color.rgb(38, 38, 38), Color.rgb(30, 30, 30),
+                        Color.rgb(255, 193, 7), Color.rgb(255, 224, 130),
+                        Color.rgb(226, 226, 226), Color.rgb(168, 168, 168),
+                        Color.rgb(30, 22, 0));
+            case 7: // Rosa: ciruela oscuro, acento rosa
+                return new UiTheme(7,
+                        Color.rgb(28, 12, 24), Color.rgb(18, 7, 15),
+                        Color.rgb(50, 24, 42), Color.rgb(64, 30, 54),
+                        Color.rgb(80, 38, 66), Color.rgb(62, 30, 52),
+                        Color.rgb(255, 138, 216), Color.rgb(255, 200, 238),
+                        Color.rgb(236, 214, 230), Color.rgb(192, 160, 184),
+                        Color.rgb(42, 8, 32));
             default: // 0 Naranja histórico, sin cambios
                 return new UiTheme(0,
                         Color.rgb(24, 16, 10), Color.rgb(16, 10, 6),

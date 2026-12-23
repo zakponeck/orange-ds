@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.13: skins nuevas, filtro Nitidez HD, presentación 4x, cámara DSi con foto (parche ORANGE_DS_DSI_CAM), textura/marco por juego, compartir sala, progreso RA.
 # v2.12: pulido de interfaz/rendimiento (sin cambios de núcleo ni audio).
 # v2.11: voz PCM real (parche ORANGE_DS_MIC_PCM abajo) sobre v2.10.
 # v2.10: .so de 64 bits alineadas a página de 16 KB (equipos Android
@@ -424,6 +425,50 @@ for ABI in $ABIS; do
   # -j2 por defecto: con -j$(nproc) el compilador de teakra puede
   # morir por falta de memoria en máquinas chicas/compartidas
   # (Error 137); en una máquina grande: ORANGE_DS_JOBS=8 ./build.sh
+
+# Orange DS v2.13: cámara DSi con foto del usuario (ORANGE_DS_DSI_CAM).
+# RequestFrame del núcleo solo generaba un patrón de prueba (TODO del
+# propio melonDS). Si Java dejó files/dsi_camera.rgb565 (256x192
+# RGB565 LE, foto elegida por Brandon), se usa como frame; si no,
+# patrón de siempre. Sin foto no cambia nada.
+python3 - <<'PYEOF'
+p = 'core/src/DSi_Camera.cpp'; s = open(p).read()
+if 'ORANGE_DS_DSI_CAM' not in s:
+    if '#include <cstdio>' not in s:
+        s = s.replace('#include "DSi_Camera.h"',
+                      '#include "DSi_Camera.h"\n#include <cstdio>', 1)
+    old = "    // TODO: picture size, data type, cropping, etc"
+    new = """    // ORANGE_DS_DSI_CAM: foto del usuario si existe (256x192 RGB565)
+    {
+        static long lastCheck = 0;
+        static bool havePhoto = false;
+        static u8 photo[256*192*2];
+        long now = (long)time(nullptr);
+        if (now != lastCheck)
+        {
+            lastCheck = now;
+            FILE* f = fopen("/data/data/com.zakponeck.orangeds/files/dsi_camera.rgb565", "rb");
+            if (f)
+            {
+                havePhoto = fread(photo, 1, sizeof(photo), f) == sizeof(photo);
+                fclose(f);
+            }
+            else havePhoto = false;
+        }
+        if (havePhoto)
+        {
+            memcpy(FrameBuffer, photo, sizeof(photo));
+            return;
+        }
+    }
+    // TODO: picture size, data type, cropping, etc"""
+    assert old in s
+    s = s.replace(old, new, 1)
+    if '#include <cstring>' not in s:
+        s = s.replace('#include <cstdio>', '#include <cstdio>\n#include <cstring>\n#include <ctime>', 1)
+    open(p, 'w').write(s)
+PYEOF
+
   (cd core && "$ANDROID_NDK_HOME/ndk-build" -j"${ORANGE_DS_JOBS:-2}" APP_ABI="$ABI" \
     APP_PLATFORM=android-26 APP_OPTIM=release APP_LDFLAGS="$PAGEFLAGS")
   mkdir -p "$WORK/apk/lib/$ABI"

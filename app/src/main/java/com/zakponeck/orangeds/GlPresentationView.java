@@ -39,7 +39,7 @@ final class GlPresentationView extends GLSurfaceView {
         Rect[] screenRects();
         /** Mitades fuente {topHalf,bottomHalf} o null = frame completo. */
         int[] sourceHalves();
-        int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT
+        int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT, 4 nitidez HD
         int presentationScale();// 1..3
     }
 
@@ -85,6 +85,14 @@ final class GlPresentationView extends GLSurfaceView {
             + "out vec4 oColor;\n"
             + "void main(){\n"
             + "  vec3 c = texture(uTex, vUv).rgb;\n"
+            + "  if (uFilter == 4) {\n"
+            + "    vec2 px = 1.0 / uSrcSize;\n"
+            + "    vec3 blur = (texture(uTex, vUv + vec2(px.x,0.0)).rgb\n"
+            + "      + texture(uTex, vUv - vec2(px.x,0.0)).rgb\n"
+            + "      + texture(uTex, vUv + vec2(0.0,px.y)).rgb\n"
+            + "      + texture(uTex, vUv - vec2(0.0,px.y)).rgb) * 0.25;\n"
+            + "    c = clamp(c + (c - blur) * 0.85, 0.0, 1.0);\n"
+            + "  }\n"
             + "  if (uFilter == 2) {\n"
             + "    vec2 g = fract(vUv * uSrcSize);\n"
             + "    float grid = 0.82 + 0.18 * smoothstep(0.0, 0.35, min(g.x, g.y));\n"
@@ -191,7 +199,7 @@ final class GlPresentationView extends GLSurfaceView {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture);
                 if (filterKey != lastFilter) {
                     // Píxel/LCD/CRT nítidos; Suave y escalado 2x/3x lineal.
-                    boolean linear = filter == 1
+                    boolean linear = filter == 1 || filter == 4
                             || source.presentationScale() > 1;
                     int mode = linear ? GLES30.GL_LINEAR : GLES30.GL_NEAREST;
                     GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D,

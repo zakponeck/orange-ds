@@ -97,12 +97,14 @@ public class EmulatorActivity extends Activity {
 
     private static final int OUTPUT_RATE = 48000;
     private static final int REQ_MIC = 41;
+    private static final int REQ_DSI_CAM = 42;
+    private static final int REQ_TEXTURE = 43;
     private static final String[] PROFILE_NAMES =
             {"Rendimiento", "Equilibrado", "Calidad", "Batería", "Auto"};
     private static final String[] SCREEN_MODE_NAMES = {
             "Doble movable", "Libro (izq/der)", "Solo superior",
             "Solo inferior", "Híbrido superior", "Híbrido inferior"};
-    private static final String[] FILTER_NAMES = {"Píxel nítido", "Suave", "LCD", "CRT"};
+    private static final String[] FILTER_NAMES = {"Píxel nítido", "Suave", "LCD", "CRT", "Nitidez HD"};
     private static final String[] LANGUAGE_NAMES =
             {"Japonés", "Inglés", "Francés", "Alemán", "Italiano", "Español"};
     private static final String[] LANGUAGE_CORE =
@@ -553,7 +555,7 @@ public class EmulatorActivity extends Activity {
         if (!(audioVolume >= 0.5f && audioVolume <= 1.5f)) audioVolume = 1f;
         // filter 0..3; migración desde el boolean smooth anterior.
         if (prefs.contains(gamePrefix + "filter")) {
-            filter = clampInt(prefs.getInt(gamePrefix + "filter", 0), 0, 3);
+            filter = clampInt(prefs.getInt(gamePrefix + "filter", 0), 0, 4);
         } else {
             boolean smooth = prefs.getBoolean(gamePrefix + "smooth",
                     prefs.getBoolean("smooth", false));
@@ -596,7 +598,7 @@ public class EmulatorActivity extends Activity {
         raList = RetroLocal.deserialize(
                 prefs.getString(gamePrefix + "ra_local_list", ""));
         gamepadSwap = prefs.getBoolean(gamePrefix + "gamepad_swap", false);
-        presentationScale = clampInt(prefs.getInt(gamePrefix + "presentation_scale", 1), 1, 3);
+        presentationScale = clampInt(prefs.getInt(gamePrefix + "presentation_scale", 1), 1, 4);
         thermalGuard = prefs.getBoolean(gamePrefix + "thermal_guard", true);
         tvMode = clampInt(prefs.getInt(gamePrefix + "tv_mode", 0), 0, 2);
         cheatsPref = prefs.getString(gamePrefix + "cheats", "");
@@ -3055,10 +3057,108 @@ public class EmulatorActivity extends Activity {
             if (a.unlocked) { unlocked++; points += a.points; }
             if (a.compiled == null) unsupported++;
         }
+        int pct = total > 0 ? unlocked * 100 / total : 0;
         return (raEnabled ? "Activado" : "Desactivado") + " · " + unlocked
-                + "/" + total + " logros locales · " + points + " puntos"
+                + "/" + total + " logros locales (" + pct + "%) · "
+                + points + " puntos"
                 + (unsupported > 0
                 ? " · " + unsupported + " con lógica no soportada" : "");
+    }
+
+
+    // ---- v2.13: cámara DSi con foto, textura/marco, compartir sala ----
+    private File textureFile() {
+        return new File(getFilesDir(),
+                "texture_" + romName.replaceAll("[^A-Za-z0-9._-]", "_") + ".png");
+    }
+
+    private volatile Bitmap textureBmp;
+    private volatile boolean textureTried;
+
+    Bitmap textureBitmap() {
+        if (!textureTried) {
+            textureTried = true;
+            try {
+                File f = textureFile();
+                if (f.exists()) textureBmp = BitmapFactory.decodeFile(f.getPath());
+            } catch (Throwable ignored) { textureBmp = null; }
+        }
+        return textureBmp;
+    }
+
+    private void pickImage(int req) {
+        try {
+            Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+            i.setType("image/*");
+            startActivityForResult(i, req);
+        } catch (Throwable t) {
+            toast("No hay selector de imágenes en este equipo");
+        }
+    }
+
+    private void pickDsiCameraPhoto() { pickImage(REQ_DSI_CAM); }
+    private void pickTexture() { pickImage(REQ_TEXTURE); }
+
+    private void shareRoomInvite() {
+        if (multiplayerRoom == null || !multiplayerRoom.isActive()) {
+            toast("Primero crea o únete a una sala WiFi");
+            return;
+        }
+        String text = "Orange DS · sala " + multiplayerRoom.code()
+                + "\nIP local: " + MultiplayerRoom.localIp()
+                + "\nMismo WiFi y mismo juego: Multijugador con código de sala.";
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_TEXT, text);
+        try {
+            startActivity(Intent.createChooser(send, "Compartir sala Orange DS"));
+        } catch (Throwable t) { toast(text); }
+    }
+
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        new Thread(() -> {
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                Bitmap bmp = BitmapFactory.decodeStream(in);
+                if (bmp == null) throw new java.io.IOException("imagen no válida");
+                if (req == REQ_DSI_CAM) {
+                    // 256x192 RGB565 LE: lo lee el parche ORANGE_DS_DSI_CAM
+                    // del núcleo en RequestFrame (sin foto, patrón de siempre).
+                    Bitmap scaled = Bitmap.createScaledBitmap(bmp, 256, 192, true);
+                    byte[] raw = new byte[256 * 192 * 2];
+                    int[] px = new int[256 * 192];
+                    scaled.getPixels(px, 0, 256, 0, 0, 256, 192);
+                    for (int i = 0; i < px.length; i++) {
+                        int c = px[i];
+                        int v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0)
+                                | ((c >> 3) & 0x001F);
+                        raw[i * 2] = (byte) v;
+                        raw[i * 2 + 1] = (byte) (v >> 8);
+                    }
+                    try (FileOutputStream out = new FileOutputStream(
+                            new File(getFilesDir(), "dsi_camera.rgb565"))) {
+                        out.write(raw);
+                    }
+                    runOnUiThread(() -> toast(
+                            "Foto puesta para la cámara DSi (modo DSi)"));
+                } else if (req == REQ_TEXTURE) {
+                    try (FileOutputStream out = new FileOutputStream(textureFile())) {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+                    }
+                    textureBmp = bmp;
+                    textureTried = true;
+                    runOnUiThread(() -> {
+                        toast("Textura/marco puesto en este juego");
+                        gameView.postInvalidate();
+                    });
+                }
+            } catch (Throwable t) {
+                runOnUiThread(() -> toast("No se pudo usar la imagen: "
+                        + t.getMessage()));
+            }
+        }).start();
     }
 
     private void raDialog() {
@@ -4313,6 +4413,7 @@ public class EmulatorActivity extends Activity {
         Button glBtn = settingsBtn(box, null);
         Button tvBtn = settingsBtn(box, null);
         Button thermalBtn = settingsBtn(box, null);
+        Button textureBtn = settingsBtn(box, v -> pickTexture());
 
         box.addView(sectionLabel("CONTROLES"));
         Button moveBtn = settingsBtn(box, null);
@@ -4367,6 +4468,8 @@ public class EmulatorActivity extends Activity {
         Button onlineBtn = settingsBtn(box, v -> onlineInfoDialog());
         Button diagBtn = settingsBtn(box, v -> netDiagDialog());
         Button gbaBtn = settingsBtn(box, null);
+        Button dsiCamBtn = settingsBtn(box, v -> pickDsiCameraPhoto());
+        Button shareRoomBtn = settingsBtn(box, v -> shareRoomInvite());
 
         box.addView(sectionLabel("JUEGO"));
         Button resetBtn = settingsBtn(box, null);
@@ -4394,6 +4497,14 @@ public class EmulatorActivity extends Activity {
         moveBtn.setText("✋ Editar controles (mover a cualquier punto · pellizcar tamaño)");
         resetCtrlBtn.setText("↩ Restablecer controles de este perfil/orientación");
         remapBtn.setText("🎮 Remapear mando físico…");
+        textureBtn.setOnLongClickListener(v -> {
+            if (textureFile().delete()) {
+                textureBmp = null;
+                toast("Textura/marco quitado");
+                gameView.postInvalidate();
+            }
+            return true;
+        });
         resetBtn.setText("Reiniciar juego");
         exitBtn.setText("Salir");
 
@@ -4477,6 +4588,13 @@ public class EmulatorActivity extends Activity {
             languageBtn.setText("Idioma de la consola: " + LANGUAGE_NAMES[language]);
             macBtn.setText("MAC aleatoria (WiFi): " + onOff(randomMac));
             wifiBtn.setText("WiFi local (multijugador en tu red): " + onOff(wifiLocal));
+            textureBtn.setText("🖼 Textura/marco HD por juego: "
+                    + (textureFile().exists() ? "puesto (tocar cambia, "
+                    + "mantener quita)" : "ninguno (tocar elige imagen)"));
+            dsiCamBtn.setText("📷 Cámara DSi: foto del teléfono… "
+                    + (new File(getFilesDir(), "dsi_camera.rgb565").exists()
+                    ? "(foto puesta)" : "(sin foto: patrón del núcleo)"));
+            shareRoomBtn.setText("📤 Compartir invitación de sala WiFi");
             roomBtn.setText(multiplayerRoom != null && multiplayerRoom.isActive()
                     ? "👥 Sala activa " + multiplayerRoom.code() + " (jugadores/ping…)"
                     : "👥 Multijugador con código de sala…");
@@ -4540,7 +4658,7 @@ public class EmulatorActivity extends Activity {
             gameView.postInvalidate();
         });
         filterBtn.setOnClickListener(v -> {
-            filter = (filter + 1) % 4;
+            filter = (filter + 1) % 5;
             prefs.edit().putInt(gamePrefix + "filter", filter)
                     .putBoolean(gamePrefix + "smooth", filter == 1).apply();
             refresh.run();
@@ -4597,7 +4715,7 @@ public class EmulatorActivity extends Activity {
                     : "Presentación Canvas (la de siempre)");
         });
         presentationBtn.setOnClickListener(v -> {
-            presentationScale = presentationScale >= 3 ? 1 : presentationScale + 1;
+            presentationScale = presentationScale >= 4 ? 1 : presentationScale + 1;
             prefs.edit().putInt(gamePrefix + "presentation_scale", presentationScale).apply();
             refresh.run(); gameView.postInvalidate();
         });
@@ -5283,6 +5401,12 @@ public class EmulatorActivity extends Activity {
         // Filtros de pantalla (no del renderer): LCD = rejilla suave,
         // CRT = scanlines + viñeta. Se dibujan sobre el rect destino.
         private void drawFilterOverlay(Canvas canvas, Rect dst) {
+            Bitmap tex = textureBitmap();
+            if (tex != null) {
+                overlayPaint.setAlpha(90);
+                canvas.drawBitmap(tex, null, dst, overlayPaint);
+                overlayPaint.setAlpha(255);
+            }
             if (filter == 2) {
                 overlayPaint.setColor(Color.argb(36, 0, 0, 0));
                 int step = Math.max(2, dp(3));
@@ -5336,7 +5460,7 @@ public class EmulatorActivity extends Activity {
             boolean gl = glActive();
             if (!gl) canvas.drawColor(theme.gameBg);
             int w = frameW, h = frameH;
-            paint.setFilterBitmap(filter == 1);
+            paint.setFilterBitmap(filter == 1 || filter == 4);
             paint.setAntiAlias(false);
 
             if (screenMode == 0) {
