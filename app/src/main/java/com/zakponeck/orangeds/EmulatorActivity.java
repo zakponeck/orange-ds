@@ -3956,7 +3956,11 @@ public class EmulatorActivity extends Activity {
                             .setSampleRate(OUTPUT_RATE)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(Math.max(minBuf * 2, 32768))
+                    // v2.17: colchón mayor (antes 32 KB ≈ 170 ms); en
+                    // escenas pesadas la cola se vaciaba y el audio se
+                    // distorsionaba por underrun. Baja latencia se
+                    // conserva como modo, el tamaño da aire.
+                    .setBufferSizeInBytes(Math.max(minBuf * 4, 65536))
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
@@ -4108,7 +4112,19 @@ public class EmulatorActivity extends Activity {
             // A 4x/8x no hace falta pintar cada frame.
             if (!skip && speedFactor >= 8 && frameIndex % 4 != 0) skip = true;
             else if (!skip && speedFactor >= 4 && frameIndex % 2 != 0) skip = true;
-            Native.setSkipVideo(skip);
+            // v2.17 frameskip real: el render 3D de este frame se ve en
+            // el siguiente; solo se salta si ese también se salta, así
+            // el frame mostrado nunca trae el 3D viejo. En automático,
+            // skipCountdown ya quedó decrementado: >0 = el siguiente
+            // también se salta. En fijo, patrón por índice.
+            boolean nextSkip;
+            if (frameskipMode > 0)
+                nextSkip = ((frameIndex + 1) % (frameskipMode + 1)) != 0;
+            else if (frameskipMode < 0)
+                nextSkip = skipCountdown > 0;
+            else
+                nextSkip = speedFactor >= 4;
+            Native.setSkipRender(skip, skip && nextSkip);
 
             long frameStart = System.nanoTime();
             synchronized (emuLock) {
@@ -4145,15 +4161,21 @@ public class EmulatorActivity extends Activity {
             maybeUpdateTvFrame();
             maybeCheckThermal();
 
-            // EMA solo con frames pintados (los saltados miden menos) y
-            // reacción anticipada: esperar a 1.15x dejaba la velocidad en
-            // ~85% con audio cortado; desde 0.92x ya se salta 1.
-            if (!skip) coreNsEma += (coreNs - coreNsEma) * 0.25;
+            // EMA solo con frames pintados (los saltados miden menos).
+            // v2.17: el salto ya es real en el núcleo, así que reacciona
+            // antes y más decidido: en acción pesada (Metal Slug bajaba
+            // a 24 FPS con salto 2 que no saltaba render) se llega al
+            // máximo sin esperar a que el audio se corte, y se baja en
+            // cuanto el frame pintado vuelve a caber en el presupuesto.
+            if (!skip) coreNsEma += (coreNs - coreNsEma) * 0.35;
             if (frameskipMode < 0 && !skip && speedFactor == 1) {
                 int max = maxAutoSkip();
-                if (coreNsEma > targetNs * 1.55) skipCountdown = max;
-                else if (coreNsEma > targetNs * 1.12) skipCountdown = Math.min(2, max);
-                else if (coreNsEma > targetNs * 0.92) skipCountdown = Math.min(1, max);
+                if (coreNsEma > targetNs * 1.35 || fpsRatio < 0.72)
+                    skipCountdown = max;
+                else if (coreNsEma > targetNs * 1.05 || fpsRatio < 0.86)
+                    skipCountdown = Math.min(2, max);
+                else if (coreNsEma > targetNs * 0.88)
+                    skipCountdown = Math.min(1, max);
             }
 
             long now = System.nanoTime();
@@ -4282,15 +4304,20 @@ public class EmulatorActivity extends Activity {
         pendingFrames += inFrames;
 
         double base = (double) inputRate / OUTPUT_RATE * speedFactor;
-        // Ajuste fino de reloj: máximo ±0,6% (antes -16%/+6%, eso
-        // deformaba el tono y sonaba fatal). Si el núcleo va lento, el
-        // frameskip anticipado recupera velocidad; aquí no se estira.
-        double target = 4800.0; // ~100 ms de cola
+        // Ajuste fino de reloj v2.17: cola objetivo ~150 ms (antes
+        // 100) y estiramiento asimétrico: si la cola se está vaciando
+        // porque el núcleo va lento, se consume hasta 2% más despacio
+        // (tono apenas perceptible) en vez de quedarse sin muestras y
+        // distorsionar por underrun; si sobra cola, máximo +0,6% para
+        // no deformar el tono como el viejo -16%/+6%.
+        double target = 7200.0; // ~150 ms de cola
         double err = (queued - target) / target;
-        double factor = 1.0 + Math.max(-0.006, Math.min(0.006, err * 0.01));
-        double desired = base * factor;
+        double adj = err < 0
+                ? Math.max(-0.02, err * 0.03)
+                : Math.min(0.006, err * 0.01);
+        double desired = base * (1.0 + adj);
         if (smoothedRatio < 0) smoothedRatio = desired;
-        smoothedRatio += (desired - smoothedRatio) * 0.03;
+        smoothedRatio += (desired - smoothedRatio) * 0.05;
         double ratio = smoothedRatio;
 
         int outFrames = 0;

@@ -2,6 +2,8 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.17: frameskip real en el núcleo (ORANGE_DS_FRAMESKIP) + audio
+# con más colchón y estiramiento anti-underrun.
 # v2.16: portadas online solo al pedirlas, cámara DSi en vivo, filtro HD Suave+, compartir progreso RA, 4 skins nuevas (12 temas); sidebar de v2.15 conservada.
 # v2.15: ajuste de menú (todo en barra lateral que se cierra, biblioteca arriba sin chips/botones sobre portadas, sin franja de borde que trague toques, compacto sin cuadros naranjas; solo interfaz).
 # v2.14: diseño compacto premium, barra lateral deslizable, biblioteca arriba, sin cuadros naranjas, ROM importada visible/resaltada (solo interfaz).
@@ -412,6 +414,149 @@ if 'orange_ds_' not in s:
     s = s.replace('global: retro_*;', 'global: retro_*; orange_ds_*;')
     open(p, 'w').write(s)
 PYEOF
+
+# Orange DS v2.17: frameskip REAL en el núcleo (ORANGE_DS_FRAMESKIP).
+# Antes el salto solo evitaba copiar el frame en el puente y melonDS
+# renderizaba igual las dos pantallas por software: en acción pesada
+# bajaba a 24 FPS con "salto auto 2" y el audio se distorsionaba por
+# underrun. Ahora, si el puente pone ORANGE_DS_SKIP_RENDER=1, el núcleo
+# no dibuja scanlines ni sprites 2D ese frame; con
+# ORANGE_DS_SKIP_RENDER_3D=1 tampoco renderiza el 3D que se vería en el
+# frame siguiente (Java solo lo activa si ese también se salta).
+# Guardas: no se salta si el juego usa display FIFO o captura a VRAM
+# (ahí el contenido renderizado sí lo lee el juego). La geometría 3D,
+# IRQ, DMA y el resto de la emulación siguen intactos.
+python3 - <<'PYEOF'
+p = 'core/src/GPU.cpp'; s = open(p).read()
+if 'ORANGE_DS_FRAMESKIP' not in s:
+    if '#include <cstdlib>' not in s:
+        s = s.replace('#include <string.h>', '#include <string.h>\n#include <cstdlib>', 1)
+    s = s.replace('bool RunFIFO;',
+        'bool RunFIFO;\n// ORANGE_DS_FRAMESKIP: salto real de render 2D este frame.\nstatic bool OrangeSkipRender = false;', 1)
+    old = """    RunFIFO = GPU2D_A.UsesFIFO() || NDS::DMAsInMode(0, 0x04);"""
+    new = """    RunFIFO = GPU2D_A.UsesFIFO() || NDS::DMAsInMode(0, 0x04);
+
+    // ORANGE_DS_FRAMESKIP: solo si el puente lo pide y el juego no
+    // necesita lo renderizado (FIFO de display o captura a VRAM).
+    {
+        const char* e = getenv("ORANGE_DS_SKIP_RENDER");
+        OrangeSkipRender = e && e[0] == '1' && !RunFIFO
+            && !(GPU2D_A.CaptureCnt & (1u << 31));
+    }"""
+    assert old in s; s = s.replace(old, new, 1)
+    old = """        if (line < 192)
+        {
+            GPU2D_Renderer->DrawScanline(line, &GPU2D_A);
+            GPU2D_Renderer->DrawScanline(line, &GPU2D_B);
+        }
+
+        // sprites are pre-rendered one scanline in advance
+        if (line < 191)
+        {
+            GPU2D_Renderer->DrawSprites(line+1, &GPU2D_A);
+            GPU2D_Renderer->DrawSprites(line+1, &GPU2D_B);
+        }"""
+    new = """        if (!OrangeSkipRender)
+        {
+            if (line < 192)
+            {
+                GPU2D_Renderer->DrawScanline(line, &GPU2D_A);
+                GPU2D_Renderer->DrawScanline(line, &GPU2D_B);
+            }
+
+            // sprites are pre-rendered one scanline in advance
+            if (line < 191)
+            {
+                GPU2D_Renderer->DrawSprites(line+1, &GPU2D_A);
+                GPU2D_Renderer->DrawSprites(line+1, &GPU2D_B);
+            }
+        }"""
+    assert old in s; s = s.replace(old, new, 1)
+    old = """    else if (VCount == 262)
+    {
+        GPU2D_Renderer->DrawSprites(0, &GPU2D_A);
+        GPU2D_Renderer->DrawSprites(0, &GPU2D_B);
+    }"""
+    new = """    else if (VCount == 262 && !OrangeSkipRender)
+    {
+        GPU2D_Renderer->DrawSprites(0, &GPU2D_A);
+        GPU2D_Renderer->DrawSprites(0, &GPU2D_B);
+    }"""
+    assert old in s; s = s.replace(old, new, 1)
+    open(p, 'w').write(s)
+
+p = 'core/src/GPU3D.cpp'; s = open(p).read()
+if 'ORANGE_DS_FRAMESKIP' not in s:
+    if '#include <cstdlib>' not in s:
+        s = s.replace('#include <string.h>', '#include <string.h>\n#include <cstdlib>', 1)
+    old = """void VCount215()
+{
+    CurrentRenderer->RenderFrame();
+}"""
+    new = """void VCount215()
+{
+    // ORANGE_DS_FRAMESKIP: el 3D renderizado aquí se ve en el frame
+    // siguiente; Java solo pide saltarlo si ese también se salta.
+    // Con captura a VRAM activa nunca se salta (el 2D espera estas
+    // líneas con semáforo y el juego lee lo capturado).
+    const char* e = getenv("ORANGE_DS_SKIP_RENDER_3D");
+    if (e && e[0] == '1' && !(GPU::GPU2D_A.CaptureCnt & (1u << 31)))
+    {
+        OrangeRenderSkipped = true;
+        return;
+    }
+    OrangeRenderSkipped = false;
+    CurrentRenderer->RenderFrame();
+}"""
+    assert old in s; s = s.replace(old, new, 1)
+    open(p, 'w').write(s)
+
+# Sincronización del renderer 3D por hilos al saltar: VCount144 espera
+# Sema_RenderDone del render lanzado en VCount215 del frame anterior;
+# si ese render se saltó, esperar colgaría el frame. Y si el 2D se
+# saltó pero el 3D sí renderizó, quedan posts de scanline sin consumir
+# que harían que GetLine no esperara el render vigente (líneas viejas).
+p = 'core/src/GPU3D.h'; s = open(p).read()
+if 'OrangeRenderSkipped' not in s:
+    s = s.replace('extern bool AbortFrame;',
+                  'extern bool AbortFrame;\nextern bool OrangeRenderSkipped; // ORANGE_DS_FRAMESKIP', 1)
+    open(p, 'w').write(s)
+p = 'core/src/GPU3D.cpp'; s = open(p).read()
+if 'bool OrangeRenderSkipped;' not in s:
+    s = s.replace('bool AbortFrame;',
+                  'bool AbortFrame;\nbool OrangeRenderSkipped = false; // ORANGE_DS_FRAMESKIP', 1)
+    open(p, 'w').write(s)
+p = 'core/src/GPU3D_Soft.cpp'; s = open(p).read()
+if 'ORANGE_DS_FRAMESKIP' not in s:
+    old = """void SoftRenderer::VCount144()
+{
+    if (RenderThreadRunning.load(std::memory_order_relaxed) && !GPU3D::AbortFrame)
+        Platform::Semaphore_Wait(Sema_RenderDone);
+}"""
+    new = """void SoftRenderer::VCount144()
+{
+    // ORANGE_DS_FRAMESKIP: si el render anterior se saltó, no hay
+    // Sema_RenderDone que esperar.
+    if (OrangeRenderSkipped) return;
+    if (RenderThreadRunning.load(std::memory_order_relaxed) && !GPU3D::AbortFrame)
+        Platform::Semaphore_Wait(Sema_RenderDone);
+}"""
+    assert old in s; s = s.replace(old, new, 1)
+    old = """    if (RenderThreadRunning.load(std::memory_order_relaxed))
+    {
+        Platform::Semaphore_Post(Sema_RenderStart);
+    }"""
+    new = """    if (RenderThreadRunning.load(std::memory_order_relaxed))
+    {
+        // ORANGE_DS_FRAMESKIP: descartar posts de scanline que el 2D
+        // saltado no consumió, para que GetLine espere este render.
+        Platform::Semaphore_Reset(Sema_ScanlineCount);
+        Platform::Semaphore_Post(Sema_RenderStart);
+    }"""
+    assert old in s; s = s.replace(old, new, 1)
+    open(p, 'w').write(s)
+PYEOF
+
 # v2.7 universal: 4 arquitecturas en un solo APK (sin splits que
 # Brandon tenga que elegir). JIT solo 64 bits; 32 bits intérprete.
 ABIS="${ORANGE_DS_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"

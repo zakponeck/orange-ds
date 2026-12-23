@@ -19,6 +19,10 @@ public final class Native {
     public static native int copyFrame(ByteBuffer buffer);
     public static native int copyFrameToBitmap(Bitmap bitmap);
     public static native void setSkipVideo(boolean skip);
+    /** v2.17 frameskip real: skip2d salta el render 2D del núcleo este
+     *  frame; skip3d salta el render 3D que se vería en el siguiente
+     *  (solo si ese también se salta, para no dejar el 3D viejo). */
+    public static native void setSkipRender(boolean skip2d, boolean skip3d);
     public static native int getSampleRate();
     public static native double getFps();
     public static native int drainAudio(short[] out);

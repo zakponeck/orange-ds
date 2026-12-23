@@ -598,6 +598,19 @@ Java_com_zakponeck_orangeds_Native_copyFrameToBitmap(JNIEnv* env, jclass clazz, 
 JNIEXPORT void JNICALL
 Java_com_zakponeck_orangeds_Native_setSkipVideo(JNIEnv* env, jclass clazz, jboolean skip) {
     (void)env; (void)clazz; skip_video = skip ? 1 : 0;
+    // v2.17: frameskip real en el núcleo (parche ORANGE_DS_FRAMESKIP).
+    // Antes solo se evitaba copiar el frame y el núcleo renderizaba
+    // igual las dos pantallas: por eso el salto no recuperaba FPS.
+    setenv("ORANGE_DS_SKIP_RENDER", skip ? "1" : "0", 1);
+    setenv("ORANGE_DS_SKIP_RENDER_3D", skip ? "1" : "0", 1);
+}
+
+JNIEXPORT void JNICALL
+Java_com_zakponeck_orangeds_Native_setSkipRender(JNIEnv* env, jclass clazz,
+                                                 jboolean skip2d, jboolean skip3d) {
+    (void)env; (void)clazz; skip_video = skip2d ? 1 : 0;
+    setenv("ORANGE_DS_SKIP_RENDER", skip2d ? "1" : "0", 1);
+    setenv("ORANGE_DS_SKIP_RENDER_3D", skip3d ? "1" : "0", 1);
 }
 
 JNIEXPORT jint JNICALL
@@ -632,6 +645,8 @@ Java_com_zakponeck_orangeds_Native_unload(JNIEnv* env, jclass clazz) {
     touch_pressed = 0;
     analog_rx = analog_ry = analog_lx = analog_ly = 0;
     skip_video = 0;
+    setenv("ORANGE_DS_SKIP_RENDER", "0", 1);
+    setenv("ORANGE_DS_SKIP_RENDER_3D", "0", 1);
     variable_update = 0;
     pthread_mutex_lock(&audio_lock);
     audio_head = audio_tail = 0;
