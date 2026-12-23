@@ -952,9 +952,11 @@ public class MainActivity extends Activity {
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(12), 0, dp(8), 0);
         TextView label = new TextView(this);
-        label.setText("▶ CONTINUAR JUGANDO");
+        label.setText("▶ CONTINUAR");
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setTextColor(theme.accentSoft);
-        label.setTextSize(13);
+        label.setTextSize(12);
         label.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         texts.addView(label);
         TextView name = new TextView(this);
@@ -962,7 +964,8 @@ public class MainActivity extends Activity {
         name.setTextColor(Color.WHITE);
         name.setTextSize(15);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        name.setMaxLines(3);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         name.setLineSpacing(0, 1.12f);
         texts.addView(name);
         TextView info = new TextView(this);

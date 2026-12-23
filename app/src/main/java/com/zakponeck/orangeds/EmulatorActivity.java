@@ -43,6 +43,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.PowerManager;
+import android.util.Log;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.MediaStore;
@@ -174,6 +175,11 @@ public class EmulatorActivity extends Activity {
     private String romName = "";
     private volatile double speedFactor = 1;
     private volatile boolean autoState = true;
+    // v2.23 arranque seguro: marcador persistente antes de cargar el
+    // autostate. Si el proceso muere al ejecutarlo, el siguiente arranque
+    // lo pone en cuarentena y entra limpio con el .sav, sin bucle de cierre.
+    private volatile boolean autoStateMarkerPending = false;
+    private volatile int autoStateSafeFrames = 0;
     private volatile boolean editMode = false;
     private volatile boolean screenEditMode = false;
     private volatile boolean settingsOpen = false;
@@ -2224,7 +2230,8 @@ public class EmulatorActivity extends Activity {
         return new File(dir, romName.replaceAll("(?i)\\.(nds|dsi|ids)$", "") + suffix);
     }
 
-    private static final byte[] AUTO_MAGIC = {'O', 'R', 'A', 'N', 'G', 'E', 'D', 'S', '1'};
+    private static final byte[] AUTO_MAGIC = {'O', 'R', 'A', 'N', 'G', 'E', 'D', 'S', '2'};
+    private static final byte[] AUTO_MAGIC_V1 = {'O', 'R', 'A', 'N', 'G', 'E', 'D', 'S', '1'};
 
     private byte[] wrapAutoState(byte[] data) {
         java.util.zip.CRC32 crc = new java.util.zip.CRC32();
@@ -2405,11 +2412,15 @@ public class EmulatorActivity extends Activity {
         }
     }
 
-    private boolean hasStateMagic(byte[] raw) {
-        if (raw == null || raw.length <= AUTO_MAGIC.length + 16) return false;
-        for (int i = 0; i < AUTO_MAGIC.length; i++)
-            if (raw[i] != AUTO_MAGIC[i]) return false;
+    private boolean hasMagic(byte[] raw, byte[] magic) {
+        if (raw == null || raw.length <= magic.length + 16) return false;
+        for (int i = 0; i < magic.length; i++)
+            if (raw[i] != magic[i]) return false;
         return true;
+    }
+
+    private boolean hasStateMagic(byte[] raw) {
+        return hasMagic(raw, AUTO_MAGIC) || hasMagic(raw, AUTO_MAGIC_V1);
     }
 
     private byte[] unwrapState(byte[] raw) {
@@ -2427,6 +2438,75 @@ public class EmulatorActivity extends Activity {
         return crc.getValue() == crcExpected ? data : null;
     }
 
+    private boolean validMelonState(byte[] data) {
+        // Cabecera melonDS: MELN + major/minor LE + longitud LE.
+        if (data == null || data.length < 16) return false;
+        if (data[0] != 'M' || data[1] != 'E' || data[2] != 'L'
+                || data[3] != 'N') return false;
+        int major = (data[4] & 0xff) | ((data[5] & 0xff) << 8);
+        int minor = (data[6] & 0xff) | ((data[7] & 0xff) << 8);
+        long len = (data[8] & 0xffL) | ((data[9] & 0xffL) << 8)
+                | ((data[10] & 0xffL) << 16) | ((data[11] & 0xffL) << 24);
+        return major == 9 && minor <= 0 && len == data.length;
+    }
+
+    private String stateFingerprint(byte[] raw) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(raw);
+        return raw.length + ":" + crc.getValue();
+    }
+
+    private File autoStateMarker() {
+        return new File(stateFile(".autostate").getAbsolutePath() + ".loading");
+    }
+
+    private boolean writeAutoStateMarker(String fingerprint) {
+        try {
+            File marker = autoStateMarker();
+            File tmp = new File(marker.getAbsolutePath() + ".tmp");
+            try (FileOutputStream os = new FileOutputStream(tmp)) {
+                os.write((fingerprint + "\n" + System.currentTimeMillis()
+                        + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                os.getFD().sync();
+            }
+            if (!tmp.renameTo(marker)) { tmp.delete(); return false; }
+            return true;
+        } catch (Exception e) {
+            Log.w("OrangeDS", "No se pudo escribir marcador autostate", e);
+            return false;
+        }
+    }
+
+    private String readAutoStateMarker() {
+        try {
+            File marker = autoStateMarker();
+            if (!marker.exists() || marker.length() <= 0
+                    || marker.length() > 4096) return null;
+            byte[] raw = readAll(marker);
+            String text = new String(raw,
+                    java.nio.charset.StandardCharsets.UTF_8).trim();
+            int nl = text.indexOf('\n');
+            return nl >= 0 ? text.substring(0, nl).trim() : text;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void clearAutoStateMarker() {
+        autoStateMarkerPending = false;
+        autoStateSafeFrames = 0;
+        try { autoStateMarker().delete(); } catch (Exception ignored) {}
+    }
+
+    private File quarantineAutoState(File f, String reason) {
+        File quarantined = new File(f.getAbsolutePath()
+                + ".crashed-" + System.currentTimeMillis());
+        boolean moved = f.renameTo(quarantined);
+        Log.w("OrangeDS", "Autostate en cuarentena (" + reason + "): "
+                + (moved ? quarantined.getName() : "no se pudo mover"));
+        return moved ? quarantined : null;
+    }
+
     private boolean loadStateFile(File f) {
         if (!f.exists() || statesDisabled()) return false;
         synchronized (emuLock) {
@@ -2434,7 +2514,7 @@ public class EmulatorActivity extends Activity {
                 if (!coreAlive) return false;
                 byte[] raw = readAll(f);
                 byte[] data = hasStateMagic(raw) ? unwrapState(raw) : raw;
-                if (data == null) return false;
+                if (data == null || !validMelonState(data)) return false;
                 int expected = Native.serializeSize();
                 if (expected > 0 && data.length != expected) return false;
                 boolean ok = Native.unserializeState(data);
@@ -2446,27 +2526,68 @@ public class EmulatorActivity extends Activity {
 
     private int loadAutoState() {
         File f = stateFile(".autostate");
-        if (!f.exists()) return 0;
+        if (!f.exists()) {
+            clearAutoStateMarker();
+            return 0;
+        }
         if (statesDisabled()) return 0; // en DSi no se toca el autostate
         synchronized (emuLock) {
             try {
                 if (!coreAlive) return 0;
                 byte[] raw = readAll(f);
+                String fingerprint = stateFingerprint(raw);
+                String previousMarker = readAutoStateMarker();
+                if (previousMarker != null
+                        && previousMarker.equals(fingerprint)) {
+                    // El arranque anterior murió cargando/ejecutando este
+                    // mismo estado: no repetir el cierre. Se conserva en
+                    // cuarentena y se entra limpio con el .sav intacto.
+                    quarantineAutoState(f, "cierre anterior al cargarlo");
+                    clearAutoStateMarker();
+                    return -2;
+                }
+                if (previousMarker != null) clearAutoStateMarker();
+                if (hasMagic(raw, AUTO_MAGIC_V1)) {
+                    // Migración v2.23: un autostate anterior a esta versión
+                    // puede ser el que cerraba Mario Kart DS. No se prueba
+                    // otra vez: cuarentena y arranque limpio con el .sav.
+                    // Los estados manuales antiguos sí siguen aceptándose.
+                    quarantineAutoState(f, "autostate anterior a v2.23");
+                    return -2;
+                }
                 if (!hasStateMagic(raw)) {
                     File bak = new File(f.getAbsolutePath() + ".bak");
                     if (bak.exists()) bak.delete();
                     f.renameTo(bak);
+                    Log.w("OrangeDS", "Autostate sin cabecera OrangeDS1");
                     return -1;
                 }
                 byte[] data = unwrapState(raw);
                 int expected = Native.serializeSize();
-                if (data == null || (expected > 0 && data.length != expected)) {
-                    f.delete();
+                if (data == null || !validMelonState(data)
+                        || (expected > 0 && data.length != expected)) {
+                    quarantineAutoState(f, "CRC/cabecera/tamaño inválido");
                     return -1;
                 }
-                if (!Native.unserializeState(data)) { f.delete(); return -1; }
+                // Marcador sincronizado ANTES de entregar bytes al núcleo.
+                // Solo se borra tras ~3 s de frames correctos en emuLoop.
+                if (!writeAutoStateMarker(fingerprint)) {
+                    Log.w("OrangeDS", "Autostate no cargado: sin marcador seguro");
+                    return -1;
+                }
+                autoStateMarkerPending = true;
+                autoStateSafeFrames = 0;
+                if (!Native.unserializeState(data)) {
+                    clearAutoStateMarker();
+                    quarantineAutoState(f, "núcleo rechazó el estado");
+                    return -1;
+                }
+                Log.i("OrangeDS", "Autostate cargado, validando frames");
                 return 1;
             } catch (Exception e) {
+                Log.w("OrangeDS", "Fallo cargando autostate", e);
+                // Si ya había marcador, conservarlo: el próximo arranque
+                // pondrá ese mismo archivo en cuarentena.
                 return -1;
             }
         }
@@ -3911,6 +4032,9 @@ public class EmulatorActivity extends Activity {
         if (autoState && !statesDisabled()) {
             int r = loadAutoState();
             if (r == 1) toast("Estado automático cargado: sigues donde ibas");
+            else if (r == -2) toast("El estado automático anterior cerraba "
+                    + "el juego: quedó en cuarentena y entras limpio "
+                    + "con tu partida guardada");
             else if (r == -1) toast("Estado automático anterior dañado descartado: "
                     + "entras con tu partida guardada");
         } else if (statesDisabled() && stateFile(".autostate").exists()) {
@@ -4311,6 +4435,11 @@ public class EmulatorActivity extends Activity {
 
             coreFrames++;
             frameIndex++;
+            if (autoStateMarkerPending
+                    && ++autoStateSafeFrames >= 180) {
+                clearAutoStateMarker();
+                Log.i("OrangeDS", "Autostate validado tras 180 frames");
+            }
             if (frameIndex % 120 == 0) ensureAudioPlaying();
             // v2.18: capturas solo si están activas; thermal/batería
             // cada ~10 s de frames (antes: reloj cada frame).
@@ -4640,6 +4769,7 @@ public class EmulatorActivity extends Activity {
 
         // Se crean en orden de secciones; refresh() pone las etiquetas.
         box.addView(sectionLabel("PARTIDA"));
+        Button restartBtn = settingsBtn(box, null);
         Button saveStateBtn = settingsBtn(box, v -> stateDialog(true));
         Button loadStateBtn = settingsBtn(box, v -> stateDialog(false));
         Button autoStateBtn = settingsBtn(box, null);
@@ -4738,7 +4868,6 @@ public class EmulatorActivity extends Activity {
         Button shareRoomBtn = settingsBtn(box, v -> shareRoomInvite());
 
         box.addView(sectionLabel("JUEGO"));
-        Button resetBtn = settingsBtn(box, null);
         Button exitBtn = settingsBtn(box, null);
 
         saveStateBtn.setText(statesDisabled()
@@ -4771,7 +4900,7 @@ public class EmulatorActivity extends Activity {
             }
             return true;
         });
-        resetBtn.setText("Reiniciar juego");
+        restartBtn.setText("↻ Reiniciar juego");
         exitBtn.setText("Salir");
 
         Runnable refresh = () -> {
@@ -5253,13 +5382,28 @@ public class EmulatorActivity extends Activity {
         };
         moveTopBtn.setOnClickListener(v -> startScreenEdit.accept(0));
         moveBottomBtn.setOnClickListener(v -> startScreenEdit.accept(1));
-        resetBtn.setOnClickListener(v -> {
-            synchronized (emuLock) { if (coreAlive) Native.reset(); }
-            clearRewind();
-            clearInputs();
-            audioFlushRequested = true;
-            refreshFrameOnce();
-            dialog.dismiss();
+        restartBtn.setOnClickListener(v -> {
+            new AlertDialog.Builder(this)
+                    .setTitle("↻ Reiniciar juego")
+                    .setMessage("¿Reiniciar el juego desde el principio? "
+                            + "Se conserva tu partida guardada (.sav) y "
+                            + "tus estados guardados; solo se pierde el "
+                            + "avance no guardado de esta sesión.")
+                    .setNegativeButton("Cancelar", null)
+                    .setPositiveButton("Reiniciar", (d, w) -> {
+                        // Guardar SRAM antes del reset: el .sav no se pierde.
+                        saveRam();
+                        synchronized (emuLock) {
+                            if (coreAlive) Native.reset();
+                        }
+                        clearRewind();
+                        clearInputs();
+                        audioFlushRequested = true;
+                        refreshFrameOnce();
+                        toast("Juego reiniciado: .sav y estados conservados");
+                        dialog.dismiss();
+                    })
+                    .show();
         });
         exitBtn.setOnClickListener(v -> {
             dialog.dismiss();
