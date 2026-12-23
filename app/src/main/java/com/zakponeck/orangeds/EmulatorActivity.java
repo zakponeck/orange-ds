@@ -106,7 +106,7 @@ public class EmulatorActivity extends Activity {
     private static final String[] SCREEN_MODE_NAMES = {
             "Doble movable", "Libro (izq/der)", "Solo superior",
             "Solo inferior", "Híbrido superior", "Híbrido inferior"};
-    private static final String[] FILTER_NAMES = {"Píxel nítido", "Suave", "LCD", "CRT", "Nitidez HD", "HD Suave+"};
+    private static final String[] FILTER_NAMES = {"Píxel nítido", "Suave", "LCD", "CRT", "Nitidez HD", "HD Suave+", "HD Bordes (GPU)"};
     private static final String[] LANGUAGE_NAMES =
             {"Japonés", "Inglés", "Francés", "Alemán", "Italiano", "Español"};
     private static final String[] LANGUAGE_CORE =
@@ -561,7 +561,7 @@ public class EmulatorActivity extends Activity {
         if (!(audioVolume >= 0.5f && audioVolume <= 1.5f)) audioVolume = 1f;
         // filter 0..3; migración desde el boolean smooth anterior.
         if (prefs.contains(gamePrefix + "filter")) {
-            filter = clampInt(prefs.getInt(gamePrefix + "filter", 0), 0, 5);
+            filter = clampInt(prefs.getInt(gamePrefix + "filter", 0), 0, 6);
         } else {
             boolean smooth = prefs.getBoolean(gamePrefix + "smooth",
                     prefs.getBoolean("smooth", false));
@@ -4546,6 +4546,7 @@ public class EmulatorActivity extends Activity {
         Button fpsBtn = settingsBtn(box, null);
         Button batteryBtn = settingsBtn(box, null);
         Button presentationBtn = settingsBtn(box, null);
+        Button internalResBtn = settingsBtn(box, null);
         Button glBtn = settingsBtn(box, null);
         Button tvBtn = settingsBtn(box, null);
         Button thermalBtn = settingsBtn(box, null);
@@ -4673,8 +4674,9 @@ public class EmulatorActivity extends Activity {
             fpsBtn.setText("Contador FPS: " + (showFps ? "Visible" : "Oculto"));
             batteryBtn.setText("Batería en pantalla: " + onOff(batteryHud)
                     + (batteryPct >= 0 ? " (" + batteryPct + "%)" : ""));
-            presentationBtn.setText("Escalado de presentación: " + presentationScale + "x"
-                    + (presentationScale == 1 ? " nítido" : " suave") + " (núcleo software 1x)");
+            presentationBtn.setText("Resolución de presentación: " + presentationScale + "x"
+                    + (presentationScale == 1 ? " nítido" : " suave") + " (no es interna)");
+            internalResBtn.setText("Resolución interna 3D: 1x (256x192) · 2x/3x no disponible en Android");
             glBtn.setText("Presentación OpenGL ES 3.0 (GPU): " + onOff(glEnabled)
                     + " (escala/filtra en GPU; no sube resolución interna)");
             tvBtn.setText("Pantalla externa / TV: "
@@ -4798,9 +4800,16 @@ public class EmulatorActivity extends Activity {
             gameView.postInvalidate();
         });
         filterBtn.setOnClickListener(v -> {
-            filter = (filter + 1) % 6;
+            filter = (filter + 1) % 7;
+            if (filter == 6 && !glEnabled) {
+                glEnabled = true; glFailNotified = false;
+                if (glView != null) { glView.setVisibility(View.VISIBLE); glView.requestRender(); }
+                gameView.setBackgroundColor(Color.TRANSPARENT);
+                toast("HD Bordes: presentación GPU activada (interno sigue 1x)");
+            }
             prefs.edit().putInt(gamePrefix + "filter", filter)
-                    .putBoolean(gamePrefix + "smooth", filter == 1).apply();
+                    .putBoolean(gamePrefix + "smooth", filter == 1)
+                    .putBoolean(gamePrefix + "gl_presentation", glEnabled).apply();
             refresh.run();
             gameView.postInvalidate();
         });
@@ -4854,6 +4863,8 @@ public class EmulatorActivity extends Activity {
                     ? "Presentación GPU OpenGL ES 3.0 activada"
                     : "Presentación Canvas (la de siempre)");
         });
+        internalResBtn.setOnClickListener(v -> toast(
+                "Interno 3D 1x: melonDS pide OpenGL de escritorio; usa HD Bordes (GPU)"));
         presentationBtn.setOnClickListener(v -> {
             presentationScale = presentationScale >= 4 ? 1 : presentationScale + 1;
             prefs.edit().putInt(gamePrefix + "presentation_scale", presentationScale).apply();
@@ -5602,7 +5613,7 @@ public class EmulatorActivity extends Activity {
             boolean gl = glActive();
             if (!gl) canvas.drawColor(theme.gameBg);
             int w = frameW, h = frameH;
-            paint.setFilterBitmap(filter == 1 || filter == 4 || filter == 5);
+            paint.setFilterBitmap(filter == 1 || filter == 4 || filter == 5 || filter == 6);
             paint.setAntiAlias(false);
 
             if (screenMode == 0) {

@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.20: presentacion HD Bordes GLES3 (sharp-bilinear) + opcion visible resolucion interna 1x honesta; nucleo/audio intactos.
 # v2.19: multijugador (invitación completa, reconexión, aviso juego/versión).
 # v2.18: pulido (menos trabajo/frame, audio float, biblioteca 1 lectura, sidebar premium, 48dp).
 # v2.17: frameskip real en el núcleo (ORANGE_DS_FRAMESKIP) + audio

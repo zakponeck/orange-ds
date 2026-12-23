@@ -39,7 +39,7 @@ final class GlPresentationView extends GLSurfaceView {
         Rect[] screenRects();
         /** Mitades fuente {topHalf,bottomHalf} o null = frame completo. */
         int[] sourceHalves();
-        int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT, 4 nitidez HD, 5 HD Suave+
+        int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT, 4 nitidez HD, 5 HD Suave+, 6 HD Bordes
         int presentationScale();// 1..3
     }
 
@@ -81,10 +81,28 @@ final class GlPresentationView extends GLSurfaceView {
             + "uniform int uFilter;\n"
             + "uniform vec2 uSrcSize;\n"
             + "uniform vec2 uDstSize;\n"
+            + "uniform vec2 uTexSize;\n"
             + "in vec2 vUv;\n"
             + "out vec4 oColor;\n"
             + "void main(){\n"
-            + "  vec3 c = texture(uTex, vUv).rgb;\n"
+            + "  vec2 uv = vUv;\n"
+            + "  if (uFilter == 6) {\n"
+            + "    vec2 pos = vUv * uTexSize - 0.5;\n"
+            + "    vec2 base = floor(pos); vec2 frac = pos - base;\n"
+            + "    vec2 ratio = max(uDstSize / uSrcSize, vec2(1.0));\n"
+            + "    vec2 sharp = clamp((frac - 0.5) * ratio + 0.5, 0.0, 1.0);\n"
+            + "    uv = (base + 0.5 + sharp) / uTexSize;\n"
+            + "  }\n"
+            + "  vec3 c = texture(uTex, uv).rgb;\n"
+            + "  if (uFilter == 6) {\n"
+            + "    vec2 px = 1.0 / uTexSize;\n"
+            + "    vec3 blur = (texture(uTex, uv + vec2(px.x,0.0)).rgb\n"
+            + "      + texture(uTex, uv - vec2(px.x,0.0)).rgb\n"
+            + "      + texture(uTex, uv + vec2(0.0,px.y)).rgb\n"
+            + "      + texture(uTex, uv - vec2(0.0,px.y)).rgb) * 0.25;\n"
+            + "    float edge = clamp(length(c - blur) * 2.4, 0.0, 1.0);\n"
+            + "    c = clamp(c + (c - blur) * (0.35 + 0.45 * edge), 0.0, 1.0);\n"
+            + "  }\n"
             + "  if (uFilter == 4) {\n"
             + "    vec2 px = 1.0 / uSrcSize;\n"
             + "    vec3 blur = (texture(uTex, vUv + vec2(px.x,0.0)).rgb\n"
@@ -124,7 +142,7 @@ final class GlPresentationView extends GLSurfaceView {
     private final class RendererImpl implements GLSurfaceView.Renderer {
         private final FrameSource source;
         private int program = 0, texture = 0, vao = 0, vbo = 0;
-        private int uTex, uFilter, uSrcSize, uDstSize;
+        private int uTex, uFilter, uSrcSize, uDstSize, uTexSize;
         private int viewW = 1, viewH = 1;
         private int texW = 0, texH = 0, lastFilter = -1;
         private int[] pixels = new int[1024 * 512];
@@ -171,6 +189,7 @@ final class GlPresentationView extends GLSurfaceView {
                 uFilter = GLES30.glGetUniformLocation(program, "uFilter");
                 uSrcSize = GLES30.glGetUniformLocation(program, "uSrcSize");
                 uDstSize = GLES30.glGetUniformLocation(program, "uDstSize");
+                uTexSize = GLES30.glGetUniformLocation(program, "uTexSize");
                 int[] ids = new int[1];
                 GLES30.glGenTextures(1, ids, 0);
                 texture = ids[0];
@@ -211,7 +230,7 @@ final class GlPresentationView extends GLSurfaceView {
                 if (filterKey != lastFilter) {
                     // Píxel/LCD/CRT nítidos; Suave y escalado 2x/3x lineal.
                     boolean linear = filter == 1 || filter == 4
-                            || source.presentationScale() > 1;
+                            || filter == 6 || source.presentationScale() > 1;
                     int mode = linear ? GLES30.GL_LINEAR : GLES30.GL_NEAREST;
                     GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D,
                             GLES30.GL_TEXTURE_MIN_FILTER, mode);
@@ -270,6 +289,7 @@ final class GlPresentationView extends GLSurfaceView {
                     }
                     GLES30.glUniform2f(uSrcSize, fw, srcH);
                     GLES30.glUniform2f(uDstSize, dst.width(), dst.height());
+                    GLES30.glUniform2f(uTexSize, fw, fh);
                     float x0 = dst.left * 2f / viewW - 1f;
                     float x1 = dst.right * 2f / viewW - 1f;
                     float y0 = 1f - dst.bottom * 2f / viewH;
