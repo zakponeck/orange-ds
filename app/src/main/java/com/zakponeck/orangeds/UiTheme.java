@@ -3,7 +3,7 @@ package com.zakponeck.orangeds;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 
-// Orange DS v2.14: temas propios de la interfaz (biblioteca, tarjetas,
+// Orange DS v2.15: temas propios de la interfaz (biblioteca, tarjetas,
 // ajustes y controles). Todos oscuros a propósito: el texto blanco y los
 // controles semitransparentes sobre el juego se leen igual en cualquiera.
 // El tema 0 ya no es el naranja histórico de cuadros: es carbón neutro

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Tema propio Orange DS v2.14 compacto premium: biblioteca, ajustes y diálogos comparten el
+    <!-- Tema propio Orange DS v2.15 compacto premium: biblioteca, ajustes y diálogos comparten el
          fondo carbón neutro, acento naranja solo en texto; sin cuadros naranjas. -->
     <style name="Theme.OrangeDS" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <item name="android:windowBackground">#101013</item>

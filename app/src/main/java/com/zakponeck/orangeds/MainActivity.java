@@ -28,7 +28,6 @@ import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -59,7 +58,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.14: diseño compacto premium (barra lateral deslizable con Continuar/accesos/ajustes, biblioteca arriba, botones chicos neutros sin cuadros naranjas; al importar o escanear ROMs se pasa a Todos, se limpia la búsqueda, se avisa el nombre y la ROM nueva queda resaltada arriba). Conserva v2.13 y sobre v2.12/v2.11: voz PCM real, presentación OpenGL ES 3.0, RA local en juego, diagnóstico STUN/NAT, intento estados DSi; sobre v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.15: ajuste de menú sobre v2.14 (biblioteca arriba de verdad: filtros/etiquetas/orden/vista solo en la barra lateral, sin fila de chips ni botones duplicados sobre las portadas; barra lateral más angosta con ✕, velo ligero y cierre al elegir, deslizar a la izquierda o tocar fuera; sin franja invisible de borde que trague toques: el gesto se detecta solo si es horizontal desde el borde, así portadas, ☰ y scroll vertical no estorban; compacto, sin cuadros naranjas). v2.14: diseño compacto premium (barra lateral deslizable con Continuar/accesos/ajustes, biblioteca arriba, botones chicos neutros sin cuadros naranjas; al importar o escanear ROMs se pasa a Todos, se limpia la búsqueda, se avisa el nombre y la ROM nueva queda resaltada arriba). Conserva v2.13 y sobre v2.12/v2.11: voz PCM real, presentación OpenGL ES 3.0, RA local en juego, diagnóstico STUN/NAT, intento estados DSi; sobre v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -67,11 +66,8 @@ public class MainActivity extends Activity {
     private GridLayout grid;
     private TextView countLabel;
     private LinearLayout continueBox;
-    private LinearLayout filterRow;
     private LinearLayout settingsPanel;
     private ScrollView libraryScroll;
-    private Button sortButton;
-    private Button viewButton;
     private Button scanButton;
     private Button recentQuickButton;
     private Button favoriteQuickButton;
@@ -85,7 +81,9 @@ public class MainActivity extends Activity {
     private FrameLayout rootFrame;
     private LinearLayout drawer;
     private View drawerScrim;
-    private View drawerEdge;
+    private LinearLayout drawerTagBox;
+    private float gestureDownX, gestureDownY;
+    private boolean gestureTracking;
     private EditText searchEdit;
     private TextView importNotice;
     private boolean drawerOpen = false;
@@ -190,11 +188,59 @@ public class MainActivity extends Activity {
         systemDir = new File(getFilesDir(), "system"); systemDir.mkdirs();
         gbaDir = new File(getFilesDir(), "gba"); gbaDir.mkdirs();
 
-        // v2.14: biblioteca arriba. Barra superior compacta + buscador +
-        // filtros y la cuadrícula manda; Continuar, accesos y ajustes
-        // viven en la barra lateral deslizable (☰ o deslizar desde el
-        // borde izquierdo), sin botones enormes ni cuadros naranjas.
-        FrameLayout frame = new FrameLayout(this);
+        // v2.15: biblioteca arriba de verdad. Solo barra superior
+        // compacta (☰/título/+ROM) y buscador; TODO el menú (Continuar,
+        // filtros, etiquetas, orden, vista, accesos y ajustes) vive en
+        // la barra lateral deslizable que se cierra al elegir, tocar
+        // fuera, deslizarla o con ✕. Sin cuadros naranjas.
+        // Gesto de barra lateral sin franja invisible que trague toques:
+        // solo se intercepta un deslizamiento claramente horizontal
+        // (desde el borde izquierdo para abrir; hacia la izquierda con
+        // la barra abierta para cerrar). Tocar portadas/☰ y hacer
+        // scroll vertical desde el borde funciona normal.
+        FrameLayout frame = new FrameLayout(this) {
+            @Override public boolean onInterceptTouchEvent(
+                    android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        gestureDownX = e.getX();
+                        gestureDownY = e.getY();
+                        gestureTracking = drawerOpen
+                                || e.getX() <= dp(28);
+                        break;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        if (gestureTracking) {
+                            float dx = e.getX() - gestureDownX;
+                            float dy = e.getY() - gestureDownY;
+                            if (!drawerOpen && dx > dp(32)
+                                    && dx > Math.abs(dy) * 1.4f) {
+                                gestureTracking = false;
+                                setDrawerOpen(true, true);
+                                return true;
+                            }
+                            if (drawerOpen && dx < -dp(32)
+                                    && -dx > Math.abs(dy) * 1.4f) {
+                                gestureTracking = false;
+                                setDrawerOpen(false, true);
+                                return true;
+                            }
+                            if (Math.abs(dy) > dp(24)
+                                    && Math.abs(dy) > Math.abs(dx))
+                                gestureTracking = false;
+                        }
+                        break;
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        gestureTracking = false;
+                        break;
+                }
+                return false;
+            }
+            @Override public boolean onTouchEvent(
+                    android.view.MotionEvent e) {
+                return true; // consume el resto del gesto ya interceptado
+            }
+        };
         rootFrame = frame;
         frame.setBackgroundColor(theme.bg);
         LinearLayout root = new LinearLayout(this);
@@ -279,11 +325,11 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)));
         root.addView(topBar);
 
-        // Buscador compacto + orden/vista chicos (también están en la barra lateral).
+        // Buscador compacto; orden y vista están solo en la barra lateral.
         LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
-        searchRow.setPadding(0, dp(8), 0, 0);
+        searchRow.setPadding(0, dp(6), 0, 0);
         EditText search = new EditText(this);
         searchEdit = search;
         search.setHint("Buscar juego o etiqueta…");
@@ -329,42 +375,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(44), dp(44));
         clearLp.setMargins(dp(6), 0, 0, 0);
         searchRow.addView(clearSearch, clearLp);
-        sortButton = new Button(this);
-        styleMainButton(sortButton);
-        sortButton.setTextSize(12);
-        updateSortLabel();
-        sortButton.setContentDescription("Cambiar el orden de la biblioteca");
-        sortButton.setOnClickListener(v -> {
-            sortMode = (sortMode + 1) % 5;
-            prefs.edit().putInt("sort", sortMode).apply();
-            updateSortLabel(); refresh();
-        });
-        LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44));
-        sortLp.setMargins(dp(6), 0, 0, 0);
-        searchRow.addView(sortButton, sortLp);
-        viewButton = new Button(this);
-        styleMainButton(viewButton);
-        viewButton.setTextSize(15);
-        updateViewLabel();
-        viewButton.setContentDescription("Cambiar entre cuadrícula y lista");
-        viewButton.setOnClickListener(v -> {
-            viewMode = viewMode == 0 ? 1 : 0;
-            prefs.edit().putInt("library_view", viewMode).apply();
-            updateViewLabel(); refresh();
-        });
-        LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        viewLp.setMargins(dp(6), 0, 0, 0);
-        searchRow.addView(viewButton, viewLp);
         root.addView(searchRow);
-
-        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
-        filterScroll.setHorizontalScrollBarEnabled(false);
-        filterRow = new LinearLayout(this);
-        filterRow.setOrientation(LinearLayout.HORIZONTAL);
-        filterRow.setPadding(0, dp(8), 0, dp(2));
-        filterScroll.addView(filterRow);
-        root.addView(filterScroll);
 
         // Aviso de ROM importada: nombre visible hasta tocarlo.
         importNotice = new TextView(this);
@@ -404,7 +415,7 @@ public class MainActivity extends Activity {
 
         // ---- Barra lateral deslizable ----
         drawerScrim = new View(this);
-        drawerScrim.setBackgroundColor(Color.argb(150, 0, 0, 0));
+        drawerScrim.setBackgroundColor(Color.argb(105, 0, 0, 0)); // velo ligero: la biblioteca se sigue viendo
         drawerScrim.setVisibility(View.GONE);
         drawerScrim.setContentDescription("Cerrar barra lateral");
         drawerScrim.setOnClickListener(v -> setDrawerOpen(false, true));
@@ -418,23 +429,12 @@ public class MainActivity extends Activity {
         drawer.setPadding(dp(14), dp(12), dp(14), dp(12));
         drawer.setVisibility(View.GONE);
         drawer.setElevation(dp(16));
-        int drawerW = Math.min(dp(300),
-                (int) (getResources().getDisplayMetrics().widthPixels * 0.86f));
+        int drawerW = Math.min(dp(272),
+                (int) (getResources().getDisplayMetrics().widthPixels * 0.80f));
         FrameLayout.LayoutParams drawerLp = new FrameLayout.LayoutParams(
                 drawerW, FrameLayout.LayoutParams.MATCH_PARENT);
         drawerLp.gravity = Gravity.START;
         frame.addView(drawer, drawerLp);
-        // Deslizar la barra hacia la izquierda para cerrarla.
-        final float[] drawerDownX = {0};
-        drawer.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
-                drawerDownX[0] = e.getRawX();
-            else if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP
-                    && drawerDownX[0] - e.getRawX() > dp(56))
-                setDrawerOpen(false, true);
-            return false;
-        });
-
         ScrollView drawerScroll = new ScrollView(this);
         LinearLayout drawerBox = new LinearLayout(this);
         drawerBox.setOrientation(LinearLayout.VERTICAL);
@@ -442,14 +442,26 @@ public class MainActivity extends Activity {
         drawer.addView(drawerScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
+        LinearLayout drawerHeader = new LinearLayout(this);
+        drawerHeader.setOrientation(LinearLayout.HORIZONTAL);
+        drawerHeader.setGravity(Gravity.CENTER_VERTICAL);
         TextView drawerTitle = new TextView(this);
         drawerTitle.setText("Orange DS  v" + appVersionName());
         drawerTitle.setTextColor(Color.WHITE);
         drawerTitle.setTextSize(18);
         drawerTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        drawerBox.addView(drawerTitle);
+        drawerHeader.addView(drawerTitle, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button drawerClose = new Button(this);
+        drawerClose.setText("✕");
+        drawerClose.setContentDescription("Cerrar barra lateral");
+        styleMainButton(drawerClose);
+        drawerClose.setOnClickListener(v -> setDrawerOpen(false, true));
+        drawerHeader.addView(drawerClose,
+                new LinearLayout.LayoutParams(dp(44), dp(44)));
+        drawerBox.addView(drawerHeader);
         TextView drawerSub = new TextView(this);
-        drawerSub.setText("Biblioteca DS/DSi · toca fuera o desliza para cerrar");
+        drawerSub.setText("Menú · se cierra al elegir, con ✕, tocando fuera o deslizando");
         drawerSub.setTextColor(theme.textMuted);
         drawerSub.setTextSize(12);
         drawerSub.setPadding(0, dp(2), 0, dp(10));
@@ -488,15 +500,22 @@ public class MainActivity extends Activity {
             setDrawerOpen(false, true);
             refresh(); scrollLibraryToTop();
         });
+        drawerTagBox = new LinearLayout(this);
+        drawerTagBox.setOrientation(LinearLayout.VERTICAL);
+        drawerBox.addView(drawerTagBox);
         drawerSortButton = quickAction(drawerBox, "", v -> {
             sortMode = (sortMode + 1) % 5;
             prefs.edit().putInt("sort", sortMode).apply();
-            updateSortLabel(); refresh();
+            updateSortLabel();
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
         });
         drawerViewButton = quickAction(drawerBox, "", v -> {
             viewMode = viewMode == 0 ? 1 : 0;
             prefs.edit().putInt("library_view", viewMode).apply();
-            updateViewLabel(); refresh();
+            updateViewLabel();
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
         });
         updateSortLabel();
         updateViewLabel();
@@ -584,26 +603,6 @@ public class MainActivity extends Activity {
         credit.setPadding(0, dp(14), 0, dp(6));
         drawerBox.addView(credit);
 
-        // Borde izquierdo invisible: deslizar hacia la derecha abre la barra.
-        View edge = new View(this);
-        drawerEdge = edge;
-        edge.setContentDescription("Deslizar para abrir la barra lateral");
-        final float[] edgeDownX = {0};
-        edge.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
-                edgeDownX[0] = e.getRawX();
-            else if (e.getActionMasked() == android.view.MotionEvent.ACTION_MOVE
-                    && e.getRawX() - edgeDownX[0] > dp(36)) {
-                setDrawerOpen(true, true);
-                return true;
-            }
-            return true;
-        });
-        FrameLayout.LayoutParams edgeLp = new FrameLayout.LayoutParams(
-                dp(14), FrameLayout.LayoutParams.MATCH_PARENT);
-        edgeLp.gravity = Gravity.START;
-        frame.addView(edge, edgeLp);
-
         setContentView(frame);
         frame.requestApplyInsets();
         root.post(() -> refresh());
@@ -681,9 +680,7 @@ public class MainActivity extends Activity {
     private void setDrawerOpen(boolean open, boolean animate) {
         if (drawer == null || drawerScrim == null) return;
         drawerOpen = open;
-        if (drawerEdge != null)
-            drawerEdge.setVisibility(open ? View.GONE : View.VISIBLE);
-        int w = drawer.getWidth() > 0 ? drawer.getWidth() : dp(300);
+        int w = drawer.getWidth() > 0 ? drawer.getWidth() : dp(272);
         drawer.animate().cancel();
         if (open) {
             drawerScrim.setVisibility(View.VISIBLE);
@@ -772,14 +769,11 @@ public class MainActivity extends Activity {
     private void updateSortLabel() {
         String name = new String[]{
                 "Recientes", "Nombre", "Tamaño", "Favoritos", "Tiempo"}[sortMode];
-        if (sortButton != null) sortButton.setText("⇅ " + name);
         if (drawerSortButton != null)
             drawerSortButton.setText("⇅  Orden: " + name);
     }
 
     private void updateViewLabel() {
-        if (viewButton != null)
-            viewButton.setText(viewMode == 0 ? "▦" : "☰");
         if (drawerViewButton != null)
             drawerViewButton.setText(viewMode == 0
                     ? "▦  Vista: cuadrícula" : "☰  Vista: lista");
@@ -857,45 +851,23 @@ public class MainActivity extends Activity {
         return "todos";
     }
 
-    private void rebuildFilterChips(File[] files) {
-        if (filterRow == null) return;
-        filterRow.removeAllViews();
-        String[][] base = {
-                {"Todos", "all"}, {"Recientes", "recent"}, {"Favoritos", "fav"},
-                {"DS", "ds"}, {"DSi", "dsi"}};
-        for (String[] item : base) {
-            Button chip = new Button(this);
-            chip.setText(item[0]);
-            chip.setContentDescription("Filtrar por " + item[0]);
-            styleChip(chip, tagFilter.isEmpty() && item[1].equals(filterMode));
-            final String mode = item[1];
-            chip.setOnClickListener(v -> {
-                setLibraryFilter(mode, "");
-                refresh();
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, dp(6), 0);
-            filterRow.addView(chip, lp);
-        }
+    /** Etiquetas dentro de la barra lateral (v2.15): en la pantalla
+     *  principal ya no hay fila de chips sobre las portadas. */
+    private void rebuildDrawerTags(File[] files) {
+        if (drawerTagBox == null) return;
+        drawerTagBox.removeAllViews();
         java.util.TreeMap<String, String> tags = new java.util.TreeMap<>();
         for (File f : files)
             for (String tag : tagsOf(f)) tags.put(normalize(tag).trim(), tag);
+        drawerTagBox.setVisibility(tags.isEmpty() ? View.GONE : View.VISIBLE);
         for (String tag : tags.values()) {
-            Button chip = new Button(this);
-            chip.setText("🏷 " + tag);
-            chip.setContentDescription("Filtrar por etiqueta " + tag);
-            styleChip(chip, normalize(tag).trim().equals(normalize(tagFilter).trim()));
-            chip.setOnClickListener(v -> {
+            Button row = quickAction(drawerTagBox, "🏷  " + tag, v -> {
                 setLibraryFilter("all", tag);
-                refresh();
+                setDrawerOpen(false, true);
+                refresh(); scrollLibraryToTop();
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, dp(6), 0);
-            filterRow.addView(chip, lp);
+            styleChip(row,
+                    normalize(tag).trim().equals(normalize(tagFilter).trim()));
         }
         updateQuickSelection();
     }
@@ -928,7 +900,7 @@ public class MainActivity extends Activity {
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         cover.setBackgroundColor(theme.surfaceAlt);
         cover.setContentDescription("Portada de " + baseNameOf(rom).replace('_', ' '));
-        card.addView(cover, new LinearLayout.LayoutParams(dp(64), dp(56)));
+        card.addView(cover, new LinearLayout.LayoutParams(dp(56), dp(48)));
         bindCover(cover, rom);
 
         LinearLayout texts = new LinearLayout(this);
@@ -1191,7 +1163,7 @@ public class MainActivity extends Activity {
         lastRefreshSignature = signature;
         final int generation = ++refreshGeneration;
         rebuildContinue(files);
-        rebuildFilterChips(files);
+        rebuildDrawerTags(files);
         grid.removeAllViews();
         List<File> games = new ArrayList<>();
         for (File f : files) {
