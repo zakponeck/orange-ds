@@ -99,12 +99,14 @@ public class EmulatorActivity extends Activity {
     private static final int REQ_MIC = 41;
     private static final int REQ_DSI_CAM = 42;
     private static final int REQ_TEXTURE = 43;
+    private static final int REQ_CAM_LIVE = 44;
+    private DsiLiveCamera dsiLiveCamera; // v2.16 cámara DSi en vivo
     private static final String[] PROFILE_NAMES =
             {"Rendimiento", "Equilibrado", "Calidad", "Batería", "Auto"};
     private static final String[] SCREEN_MODE_NAMES = {
             "Doble movable", "Libro (izq/der)", "Solo superior",
             "Solo inferior", "Híbrido superior", "Híbrido inferior"};
-    private static final String[] FILTER_NAMES = {"Píxel nítido", "Suave", "LCD", "CRT", "Nitidez HD"};
+    private static final String[] FILTER_NAMES = {"Píxel nítido", "Suave", "LCD", "CRT", "Nitidez HD", "HD Suave+"};
     private static final String[] LANGUAGE_NAMES =
             {"Japonés", "Inglés", "Francés", "Alemán", "Italiano", "Español"};
     private static final String[] LANGUAGE_CORE =
@@ -555,7 +557,7 @@ public class EmulatorActivity extends Activity {
         if (!(audioVolume >= 0.5f && audioVolume <= 1.5f)) audioVolume = 1f;
         // filter 0..3; migración desde el boolean smooth anterior.
         if (prefs.contains(gamePrefix + "filter")) {
-            filter = clampInt(prefs.getInt(gamePrefix + "filter", 0), 0, 4);
+            filter = clampInt(prefs.getInt(gamePrefix + "filter", 0), 0, 5);
         } else {
             boolean smooth = prefs.getBoolean(gamePrefix + "smooth",
                     prefs.getBoolean("smooth", false));
@@ -1998,6 +2000,34 @@ public class EmulatorActivity extends Activity {
                 toast("Sin permiso de micrófono: usa el botón 🎤");
             }
         }
+        if (req == REQ_CAM_LIVE) {
+            if (results.length > 0
+                    && results[0] == PackageManager.PERMISSION_GRANTED) {
+                toggleDsiLiveCamera();
+            } else {
+                toast("Sin permiso de cámara: queda la foto o el patrón");
+            }
+        }
+    }
+
+    // v2.16: cámara DSi en vivo (frontal, ~2 fps al archivo del núcleo).
+    private void toggleDsiLiveCamera() {
+        if (dsiLiveCamera != null && dsiLiveCamera.isRunning()) {
+            dsiLiveCamera.stop();
+            toast("Cámara DSi en vivo apagada");
+            return;
+        }
+        if (checkSelfPermission(android.Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{android.Manifest.permission.CAMERA},
+                    REQ_CAM_LIVE);
+            return;
+        }
+        if (dsiLiveCamera == null) dsiLiveCamera = new DsiLiveCamera(this);
+        toast(dsiLiveCamera.start()
+                ? "Cámara DSi en vivo encendida (modo DSi)"
+                : "No se pudo abrir la cámara de este equipo");
     }
 
     private void startMic() {
@@ -3199,6 +3229,26 @@ public class EmulatorActivity extends Activity {
                         + "ID del juego o agrega uno propio."
                 : sb.toString());
         box.addView(listView);
+        // v2.16: compartir/exportar el progreso RA local como texto.
+        Button shareRa = new Button(this);
+        shareRa.setText("📤 Compartir mi progreso RA (texto)");
+        shareRa.setOnClickListener(v -> {
+            StringBuilder t = new StringBuilder();
+            t.append("Orange DS · ").append(romName).append("\n")
+                    .append(raStatusText()).append("\n");
+            for (RetroLocal.Achievement a : raList)
+                t.append(a.unlocked ? "🏆 " : "⬜ ").append(a.title)
+                        .append(a.points > 0 ? " (" + a.points + ")" : "")
+                        .append("\n");
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_TEXT, t.toString());
+            try {
+                startActivity(Intent.createChooser(send,
+                        "Compartir progreso RetroAchievements"));
+            } catch (Throwable ignored) { toast(t.toString()); }
+        });
+        box.addView(shareRa);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
         new AlertDialog.Builder(this)
@@ -4469,6 +4519,7 @@ public class EmulatorActivity extends Activity {
         Button diagBtn = settingsBtn(box, v -> netDiagDialog());
         Button gbaBtn = settingsBtn(box, null);
         Button dsiCamBtn = settingsBtn(box, v -> pickDsiCameraPhoto());
+        Button dsiLiveBtn = settingsBtn(box, v -> toggleDsiLiveCamera());
         Button shareRoomBtn = settingsBtn(box, v -> shareRoomInvite());
 
         box.addView(sectionLabel("JUEGO"));
@@ -4594,6 +4645,9 @@ public class EmulatorActivity extends Activity {
             dsiCamBtn.setText("📷 Cámara DSi: foto del teléfono… "
                     + (new File(getFilesDir(), "dsi_camera.rgb565").exists()
                     ? "(foto puesta)" : "(sin foto: patrón del núcleo)"));
+            dsiLiveBtn.setText("🎥 Cámara DSi en vivo: "
+                    + (dsiLiveCamera != null && dsiLiveCamera.isRunning()
+                    ? "encendida (tocar apaga)" : "apagada (tocar enciende)"));
             shareRoomBtn.setText("📤 Compartir invitación de sala WiFi");
             roomBtn.setText(multiplayerRoom != null && multiplayerRoom.isActive()
                     ? "👥 Sala activa " + multiplayerRoom.code() + " (jugadores/ping…)"
@@ -4658,7 +4712,7 @@ public class EmulatorActivity extends Activity {
             gameView.postInvalidate();
         });
         filterBtn.setOnClickListener(v -> {
-            filter = (filter + 1) % 5;
+            filter = (filter + 1) % 6;
             prefs.edit().putInt(gamePrefix + "filter", filter)
                     .putBoolean(gamePrefix + "smooth", filter == 1).apply();
             refresh.run();
@@ -5211,6 +5265,7 @@ public class EmulatorActivity extends Activity {
         updateKeepScreenOn();
         persistPlaytime();
         stopMic();
+        if (dsiLiveCamera != null) dsiLiveCamera.stop();
         if (multicastLock != null && multicastLock.isHeld()) {
             try { multicastLock.release(); } catch (Exception ignored) {}
         }
@@ -5246,6 +5301,7 @@ public class EmulatorActivity extends Activity {
         paused = false;
         macroCancel = true;
         stopMic();
+        if (dsiLiveCamera != null) dsiLiveCamera.stop();
         raThreadRun = false;
         if (gifRecording) {
             gifRecording = false;
@@ -5460,7 +5516,7 @@ public class EmulatorActivity extends Activity {
             boolean gl = glActive();
             if (!gl) canvas.drawColor(theme.gameBg);
             int w = frameW, h = frameH;
-            paint.setFilterBitmap(filter == 1 || filter == 4);
+            paint.setFilterBitmap(filter == 1 || filter == 4 || filter == 5);
             paint.setAntiAlias(false);
 
             if (screenMode == 0) {

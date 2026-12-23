@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.16: portadas online solo al pedirlas, cámara DSi en vivo, filtro HD Suave+, compartir progreso RA, 4 skins nuevas (12 temas); sidebar de v2.15 conservada.
 # v2.15: ajuste de menú (todo en barra lateral que se cierra, biblioteca arriba sin chips/botones sobre portadas, sin franja de borde que trague toques, compacto sin cuadros naranjas; solo interfaz).
 # v2.14: diseño compacto premium, barra lateral deslizable, biblioteca arriba, sin cuadros naranjas, ROM importada visible/resaltada (solo interfaz).
 # v2.13: skins nuevas, filtro Nitidez HD, presentación 4x, cámara DSi con foto (parche ORANGE_DS_DSI_CAM), textura/marco por juego, compartir sala, progreso RA.

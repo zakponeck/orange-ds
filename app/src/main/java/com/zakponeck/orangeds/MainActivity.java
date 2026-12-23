@@ -532,6 +532,11 @@ public class MainActivity extends Activity {
             setDrawerOpen(false, false);
             openMultiplayerHome();
         });
+        // v2.16: portadas online SOLO al tocar (nada automático).
+        quickAction(drawerBox, "🖼  Portadas online (faltantes)", v -> {
+            setDrawerOpen(false, false);
+            downloadMissingCovers();
+        });
 
         drawerBox.addView(drawerSection("Ajustes"));
         settingsQuickButton = quickAction(drawerBox, "⚙  Ajustes de inicio y biblioteca", v -> {
@@ -1476,6 +1481,7 @@ public class MainActivity extends Activity {
                         : ": " + String.join(", ", tagsOf(rom))),
                 "🖼 Cambiar portada (imagen)",
                 "🎨 Portada automática (icono del juego)",
+                "🌐 Descargar portada online (solo al pedirla)",
                 "⚙ Ajustes de este juego",
                 "🃏 Trucos Action Replay",
                 "⬆ Exportar partida .sav",
@@ -1519,19 +1525,19 @@ public class MainActivity extends Activity {
                             }
                             break;
                         }
-                        case 5: gameSettings(rom); break;
-                        case 6: cheatsDialog(rom); break;
-                        case 7: exportSav(rom); break;
-                        case 8: pickForRom(rom, REQ_IMPORT_SAV); break;
-                        case 9: exportBackup(rom); break;
-                        case 10: pickForRom(rom, REQ_IMPORT_BACKUP); break;
-                        case 11: gbaSlotMenu(rom); break;
-                        case 12: notesDialog(rom); break;
-                        case 13: webDavDialog(rom); break;
-                        case 14: retroAchievementsDialog(rom); break;
-                        case 15: saveEditorDialog(rom); break;
-                        case 16: gameInfo(rom); break;
-                        case 17:
+                        case 6: gameSettings(rom); break;
+                        case 7: cheatsDialog(rom); break;
+                        case 8: exportSav(rom); break;
+                        case 9: pickForRom(rom, REQ_IMPORT_SAV); break;
+                        case 10: exportBackup(rom); break;
+                        case 11: pickForRom(rom, REQ_IMPORT_BACKUP); break;
+                        case 12: gbaSlotMenu(rom); break;
+                        case 13: notesDialog(rom); break;
+                        case 14: webDavDialog(rom); break;
+                        case 15: retroAchievementsDialog(rom); break;
+                        case 16: saveEditorDialog(rom); break;
+                        case 17: gameInfo(rom); break;
+                        case 18:
                             new AlertDialog.Builder(this)
                                     .setTitle("Borrar ROM")
                                     .setMessage("¿Borrar «" + rom.getName()
@@ -1549,6 +1555,84 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+
+
+    // ---- v2.16: portadas online solo al pedirlas (libretro-thumbnails) ----
+    private boolean fetchCoverOnline(File rom) {
+        String base = baseNameOf(rom);
+        String clean = base.replace('_', ' ')
+                .replaceAll("\\[[^\\]]*\\]", " ")
+                .replaceAll("\\([^)]*\\)", " ")
+                .replaceAll("\\s+", " ").trim();
+        String[] names = {base.replace('_', ' '), clean,
+                clean + " (USA)", clean + " (Europe)", clean + " (Japan)"};
+        java.util.LinkedHashSet<String> tried = new java.util.LinkedHashSet<>();
+        for (String name : names) {
+            if (name.isEmpty() || !tried.add(name)) continue;
+            try {
+                String enc = java.net.URLEncoder.encode(name, "UTF-8")
+                        .replace("+", "%20");
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL("https://raw.githubusercontent.com/"
+                        + "libretro-thumbnails/Nintendo_-_Nintendo_DS/master/"
+                        + "Named_Boxarts/" + enc + ".png").openConnection();
+                c.setConnectTimeout(8000); c.setReadTimeout(12000);
+                if (c.getResponseCode() != 200) continue;
+                Bitmap bmp;
+                try (InputStream in = c.getInputStream()) {
+                    bmp = BitmapFactory.decodeStream(in);
+                }
+                if (bmp == null) continue;
+                File out = new File(coversDir, base + ".png");
+                try (FileOutputStream fos = new FileOutputStream(out)) {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                }
+                return true;
+            } catch (Exception ignored) { }
+        }
+        return false;
+    }
+
+    private void downloadCoverOnline(File rom, boolean announce) {
+        if (announce) toast("Buscando portada online de "
+                + baseNameOf(rom).replace('_', ' ') + "…");
+        new Thread(() -> {
+            boolean ok = fetchCoverOnline(rom);
+            runOnUiThread(() -> {
+                if (ok) { coverCache.evictAll(); refresh(); }
+                if (announce) toast(ok ? "Portada online puesta"
+                        : "No se encontró portada online con ese nombre; "
+                        + "puedes poner una imagen a mano");
+            });
+        }, "cover-online").start();
+    }
+
+    private void downloadMissingCovers() {
+        File[] files = romsDir.listFiles((d, n) -> isRomName(n));
+        if (files == null || files.length == 0) {
+            toast("No hay juegos en la biblioteca"); return;
+        }
+        java.util.List<File> missing = new ArrayList<>();
+        for (File rom : files)
+            if (!new File(coversDir, baseNameOf(rom) + ".png").exists())
+                missing.add(rom);
+        if (missing.isEmpty()) {
+            toast("Todos tus juegos ya tienen portada personalizada");
+            return;
+        }
+        toast("Buscando portadas online de " + missing.size()
+                + " juegos (solo esta vez, al pedirlo)…");
+        new Thread(() -> {
+            int ok = 0;
+            for (File rom : missing) if (fetchCoverOnline(rom)) ok++;
+            final int done = ok;
+            runOnUiThread(() -> {
+                coverCache.evictAll(); refresh();
+                toast("Portadas online: " + done + " de " + missing.size()
+                        + " encontradas");
+            });
+        }, "covers-online").start();
+    }
 
     private void tagsDialog(File rom) {
         LinearLayout box = dialogBox();

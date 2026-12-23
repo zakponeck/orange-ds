@@ -12,7 +12,8 @@ import android.graphics.Color;
 final class UiTheme {
     static final String[] NAMES = {
             "Naranja", "Medianoche", "Bosque", "Uva", "Cereza", "Océano",
-            "Carbón AMOLED", "Rosa"};
+            "Carbón AMOLED", "Rosa", "Menta", "Atardecer",
+            "Neón", "Café"};
 
     final int index;
     final int bg;         // fondo de biblioteca
@@ -103,6 +104,34 @@ final class UiTheme {
                         Color.rgb(255, 138, 216), Color.rgb(255, 200, 238),
                         Color.rgb(236, 214, 230), Color.rgb(192, 160, 184),
                         Color.rgb(42, 8, 32));
+            case 8: // Menta
+                return new UiTheme(8, Color.rgb(8,22,18), Color.rgb(5,14,11),
+                        Color.rgb(18,42,34), Color.rgb(26,56,45),
+                        Color.rgb(34,72,58), Color.rgb(26,56,45),
+                        Color.rgb(94,234,180), Color.rgb(178,248,216),
+                        Color.rgb(206,236,222), Color.rgb(150,190,170),
+                        Color.rgb(6,32,22));
+            case 9: // Atardecer
+                return new UiTheme(9, Color.rgb(28,14,20), Color.rgb(18,8,13),
+                        Color.rgb(52,26,36), Color.rgb(68,34,46),
+                        Color.rgb(86,42,56), Color.rgb(66,34,46),
+                        Color.rgb(255,150,110), Color.rgb(255,205,170),
+                        Color.rgb(240,218,210), Color.rgb(196,160,150),
+                        Color.rgb(44,16,8));
+            case 10: // Neón
+                return new UiTheme(10, Color.rgb(5,8,20), Color.rgb(3,5,13),
+                        Color.rgb(14,20,44), Color.rgb(20,28,60),
+                        Color.rgb(26,38,78), Color.rgb(20,30,62),
+                        Color.rgb(0,240,255), Color.rgb(170,250,255),
+                        Color.rgb(210,230,250), Color.rgb(150,175,210),
+                        Color.rgb(0,26,32));
+            case 11: // Café
+                return new UiTheme(11, Color.rgb(24,17,12), Color.rgb(15,10,7),
+                        Color.rgb(46,34,24), Color.rgb(60,45,32),
+                        Color.rgb(76,57,40), Color.rgb(58,43,30),
+                        Color.rgb(230,180,120), Color.rgb(248,220,180),
+                        Color.rgb(238,224,204), Color.rgb(196,172,146),
+                        Color.rgb(40,26,10));
             default: // 0 Naranja: carbón neutro, naranja solo de acento
                 return new UiTheme(0,
                         Color.rgb(16, 16, 19), Color.rgb(10, 10, 12),

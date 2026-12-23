@@ -39,7 +39,7 @@ final class GlPresentationView extends GLSurfaceView {
         Rect[] screenRects();
         /** Mitades fuente {topHalf,bottomHalf} o null = frame completo. */
         int[] sourceHalves();
-        int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT, 4 nitidez HD
+        int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT, 4 nitidez HD, 5 HD Suave+
         int presentationScale();// 1..3
     }
 
@@ -92,6 +92,17 @@ final class GlPresentationView extends GLSurfaceView {
             + "      + texture(uTex, vUv + vec2(0.0,px.y)).rgb\n"
             + "      + texture(uTex, vUv - vec2(0.0,px.y)).rgb) * 0.25;\n"
             + "    c = clamp(c + (c - blur) * 0.85, 0.0, 1.0);\n"
+            + "  }\n"
+            + "  if (uFilter == 5) {\n"
+            + "    vec2 px = 1.0 / uSrcSize;\n"
+            + "    vec3 n = texture(uTex, vUv + vec2(px.x,0.0)).rgb\n"
+            + "      + texture(uTex, vUv - vec2(px.x,0.0)).rgb\n"
+            + "      + texture(uTex, vUv + vec2(0.0,px.y)).rgb\n"
+            + "      + texture(uTex, vUv - vec2(0.0,px.y)).rgb;\n"
+            + "    vec3 soft = (c * 4.0 + n) / 8.0;\n"
+            + "    float edge = length(c - n * 0.25);\n"
+            + "    c = mix(soft, c, clamp(edge * 2.2, 0.0, 1.0));\n"
+            + "    c = clamp(c * 1.04, 0.0, 1.0);\n"
             + "  }\n"
             + "  if (uFilter == 2) {\n"
             + "    vec2 g = fract(vUv * uSrcSize);\n"
