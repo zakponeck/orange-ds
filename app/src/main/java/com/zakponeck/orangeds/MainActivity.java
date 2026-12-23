@@ -67,6 +67,7 @@ public class MainActivity extends Activity {
     private TextView countLabel;
     private LinearLayout continueBox;
     private LinearLayout settingsPanel;
+    private TextView settingsNote;
     private ScrollView libraryScroll;
     private Button scanButton;
     private Button recentQuickButton;
@@ -356,12 +357,15 @@ public class MainActivity extends Activity {
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {
-                query = normalize(s.toString()).trim();
+                String next = normalize(s.toString()).trim();
+                boolean changed = !next.equals(query);
+                query = next;
                 if (clearSearchButton != null)
                     clearSearchButton.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+                if (!changed) return;
                 if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
                 pendingSearch = () -> refresh();
-                searchHandler.postDelayed(pendingSearch, 140);
+                searchHandler.postDelayed(pendingSearch, 160);
             }
             public void afterTextChanged(Editable s) {}
         });
@@ -376,9 +380,8 @@ public class MainActivity extends Activity {
         styleMainButton(clearSearch);
         clearSearch.setOnClickListener(v -> {
             if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
-            query = "";
+            // setText dispara el watcher una sola vez; sin refresh extra.
             search.setText("");
-            refresh();
         });
         LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         clearLp.setMargins(dp(6), 0, 0, 0);
@@ -475,7 +478,7 @@ public class MainActivity extends Activity {
         styleMainButton(drawerClose);
         drawerClose.setOnClickListener(v -> setDrawerOpen(false, true));
         drawerHeader.addView(drawerClose,
-                new LinearLayout.LayoutParams(dp(44), dp(44)));
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
         drawerBox.addView(drawerHeader);
         TextView drawerSub = new TextView(this);
         drawerSub.setText("Menú · se cierra al elegir, con ✕, tocando fuera o deslizando");
@@ -558,6 +561,7 @@ public class MainActivity extends Activity {
         drawerBox.addView(drawerSection("Ajustes"));
         settingsQuickButton = quickAction(drawerBox, "⚙  Ajustes de inicio y biblioteca", v -> {
             boolean show = settingsPanel.getVisibility() != View.VISIBLE;
+            if (show) fillSettingsNote();
             settingsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
             styleChip(settingsQuickButton, show);
         });
@@ -597,12 +601,7 @@ public class MainActivity extends Activity {
             toast("Tema: " + UiTheme.NAMES[next]);
             recreate();
         });
-        TextView settingsNote = new TextView(this);
-        settingsNote.setText("La vista, el orden y el filtro se guardan. "
-                + "Escanear importa copias a Orange DS; tus archivos originales no se tocan.\n\n"
-                + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
-                + "Temas: " + String.join(", ", UiTheme.NAMES) + ". "
-                + "El tema se aplica a biblioteca, tarjetas, ajustes y controles.");
+        settingsNote = new TextView(this);
         settingsNote.setTextColor(theme.textMuted);
         settingsNote.setTextSize(12);
         settingsNote.setLineSpacing(0, 1.2f);
@@ -628,6 +627,17 @@ public class MainActivity extends Activity {
         setContentView(frame);
         frame.requestApplyInsets();
         root.post(() -> refresh());
+    }
+
+    // v2.21: el resumen del equipo se calcula al abrir Ajustes, no
+    // en el arranque con el panel oculto.
+    private void fillSettingsNote() {
+        if (settingsNote == null || settingsNote.getText().length() > 0) return;
+        settingsNote.setText("La vista, el orden y el filtro se guardan. "
+                + "Escanear importa copias a Orange DS; tus archivos originales no se tocan.\n\n"
+                + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
+                + "Temas: " + String.join(", ", UiTheme.NAMES) + ". "
+                + "El tema se aplica a biblioteca, tarjetas, ajustes y controles.");
     }
 
     @Override protected void onDestroy() {
@@ -678,8 +688,8 @@ public class MainActivity extends Activity {
         b.setLineSpacing(0, 1.1f);
         b.setGravity(Gravity.CENTER);
         b.setPadding(dp(10), dp(6), dp(10), dp(6));
-        b.setMinWidth(dp(40));
-        b.setMinHeight(dp(40));
+        b.setMinWidth(dp(48));
+        b.setMinHeight(dp(48));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(theme.surface);
         bg.setCornerRadius(dp(10));
@@ -730,6 +740,19 @@ public class MainActivity extends Activity {
     }
 
 
+    // v2.21: al rotar, la barra lateral recalcula su ancho (antes
+    // conservaba el de la orientación de arranque).
+    private void updateDrawerWidth() {
+        if (drawer == null) return;
+        int w = Math.min(dp(272),
+                (int) (getResources().getDisplayMetrics().widthPixels * 0.80f));
+        android.view.ViewGroup.LayoutParams lp = drawer.getLayoutParams();
+        if (lp != null && lp.width != w) {
+            lp.width = w;
+            drawer.setLayoutParams(lp);
+        }
+    }
+
     private String appVersionName() {
         try {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -776,8 +799,8 @@ public class MainActivity extends Activity {
         b.setGravity(inDrawer ? Gravity.START | Gravity.CENTER_VERTICAL
                 : Gravity.CENTER);
         b.setPadding(dp(12), dp(5), dp(12), dp(5));
-        b.setMinWidth(dp(40));
-        b.setMinHeight(inDrawer ? dp(48) : dp(40));
+        b.setMinWidth(dp(48));
+        b.setMinHeight(dp(48));
         GradientDrawable bg = new GradientDrawable();
         // Seleccionado: tinte translúcido + borde de acento, nunca un
         // cuadro naranja sólido.
@@ -963,14 +986,14 @@ public class MainActivity extends Activity {
         play.setTextSize(20);
         play.setOnClickListener(v -> { setDrawerOpen(false, false); play(rom); });
         play.setTextColor(theme.accentSoft);
-        card.addView(play, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        card.addView(play, new LinearLayout.LayoutParams(dp(48), dp(48)));
         Button menu = new Button(this);
         menu.setText("⋮");
         menu.setContentDescription("Opciones de " + baseNameOf(rom).replace('_', ' '));
         styleMainButton(menu);
         menu.setTextSize(22);
         menu.setOnClickListener(v -> gameMenu(rom));
-        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         menuLp.setMargins(dp(4), 0, 0, 0);
         card.addView(menu, menuLp);
         card.setContentDescription("Continuar " + baseNameOf(rom).replace('_', ' '));
@@ -1042,6 +1065,7 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(c);
         // Rotación: insets/notch nuevos y columnas según el nuevo ancho.
         if (rootFrame != null) rootFrame.requestApplyInsets();
+        updateDrawerWidth();
         if (grid != null) grid.post(() -> refresh(false));
     }
 
@@ -1416,8 +1440,8 @@ public class MainActivity extends Activity {
             play.setTextColor(theme.accentSoft);
             play.setTextSize(16);
             play.setOnClickListener(v -> play(rom));
-            card.addView(play, new LinearLayout.LayoutParams(dp(44), dp(44)));
-            LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            card.addView(play, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(48), dp(48));
             menuLp.setMargins(dp(4), 0, 0, 0);
             card.addView(cardMenuButton(rom), menuLp);
             card.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' ')
