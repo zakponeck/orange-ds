@@ -4054,17 +4054,21 @@ public class EmulatorActivity extends Activity {
                 audioFlushRequested = false;
                 audioGateWasOpen = audioGateOpen;
             }
-            long nowSav = System.nanoTime();
-            if (nowSav - lastSavCheck >= 20_000_000_000L) {
-                lastSavCheck = nowSav;
-                maybeAutoSaveRam();
-            }
-            // Playtime: segundos reales jugando (sin pausa).
-            long nowMs = System.currentTimeMillis();
-            if (nowMs - lastPlaytimeTick >= 1000) {
-                playtimeSec += (nowMs - lastPlaytimeTick) / 1000;
-                lastPlaytimeTick = nowMs;
-                if (playtimeSec % 10 == 0) persistPlaytime();
+            // v2.18: relojes solo cada ~1 s de frames, no cada frame:
+            // en acción pesada cada llamada cuenta y batería/thermal
+            // no cambian a 60 Hz. El guardado .sav sigue cada 20 s.
+            if ((frameIndex & 63) == 0) {
+                long nowSav = System.nanoTime();
+                if (nowSav - lastSavCheck >= 20_000_000_000L) {
+                    lastSavCheck = nowSav;
+                    maybeAutoSaveRam();
+                }
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastPlaytimeTick >= 1000) {
+                    playtimeSec += (nowMs - lastPlaytimeTick) / 1000;
+                    lastPlaytimeTick = nowMs;
+                    if (playtimeSec % 10 == 0) persistPlaytime();
+                }
             }
 
             // Turbo A/B: alterna cada 2 frames mientras se mantiene.
@@ -4155,11 +4159,13 @@ public class EmulatorActivity extends Activity {
             coreFrames++;
             frameIndex++;
             if (frameIndex % 120 == 0) ensureAudioPlaying();
-            maybeCaptureRewind();
-            maybeCaptureGifFrame();
-            maybeCaptureMp4Frame();
-            maybeUpdateTvFrame();
-            maybeCheckThermal();
+            // v2.18: capturas solo si están activas; thermal/batería
+            // cada ~10 s de frames (antes: reloj cada frame).
+            if (rewindOn) maybeCaptureRewind();
+            if (gifRecording) maybeCaptureGifFrame();
+            if (mp4Recording) maybeCaptureMp4Frame();
+            if (tvMode != 0) maybeUpdateTvFrame();
+            if (frameIndex % 600 == 0) maybeCheckThermal();
 
             // EMA solo con frames pintados (los saltados miden menos).
             // v2.17: el salto ya es real en el núcleo, así que reacciona
@@ -4176,6 +4182,12 @@ public class EmulatorActivity extends Activity {
                     skipCountdown = Math.min(2, max);
                 else if (coreNsEma > targetNs * 0.88)
                     skipCountdown = Math.min(1, max);
+                else if (coreNsEma < targetNs * 0.80 && fpsRatio > 0.97)
+                    // v2.18: si la escena se aligera (fin de una
+                    // explosión en Metal Slug), deja de saltar ya en
+                    // vez de agotar el countdown: más frames visibles
+                    // sin tocar el ritmo del núcleo ni el audio.
+                    skipCountdown = 0;
             }
 
             long now = System.nanoTime();
@@ -4320,20 +4332,34 @@ public class EmulatorActivity extends Activity {
         smoothedRatio += (desired - smoothedRatio) * 0.05;
         double ratio = smoothedRatio;
 
+        // v2.18: remuestreo en float con volumen/limitador en línea
+        // (antes: double + llamada limit() por muestra, ~96k/s).
+        // Mismo algoritmo lineal y mismo soft-clip que v2.17.
         int outFrames = 0;
         int maxOut = out.length / 2;
+        float vol = audioVolume;
+        float ratioF = (float) ratio;
+        float pos = (float) resamplePos;
+        int limitFrames = pendingFrames - 1;
         while (outFrames < maxOut) {
-            int i = (int) resamplePos;
-            if (i + 1 >= pendingFrames) break;
-            float frac = (float) (resamplePos - i);
-            float vol = audioVolume;
-            int a = pendingAudio[i * 2], b = pendingAudio[i * 2 + 2];
-            int c = pendingAudio[i * 2 + 1], d = pendingAudio[i * 2 + 3];
-            out[outFrames * 2] = limit((a + (b - a) * frac) * vol);
-            out[outFrames * 2 + 1] = limit((c + (d - c) * frac) * vol);
+            int i = (int) pos;
+            if (i >= limitFrames) break;
+            float frac = pos - i;
+            int idx = i * 2;
+            int a = pendingAudio[idx], b = pendingAudio[idx + 2];
+            int c = pendingAudio[idx + 1], d = pendingAudio[idx + 3];
+            float l = (a + (b - a) * frac) * vol;
+            float r = (c + (d - c) * frac) * vol;
+            if (l > 30000f) l = 30000f + (l - 30000f) * 0.25f;
+            else if (l < -30000f) l = -30000f + (l + 30000f) * 0.25f;
+            if (r > 30000f) r = 30000f + (r - 30000f) * 0.25f;
+            else if (r < -30000f) r = -30000f + (r + 30000f) * 0.25f;
+            out[outFrames * 2] = (short) Math.max(-32768f, Math.min(32767f, l));
+            out[outFrames * 2 + 1] = (short) Math.max(-32768f, Math.min(32767f, r));
             outFrames++;
-            resamplePos += ratio;
+            pos += ratioF;
         }
+        resamplePos = pos;
 
         int consumed = Math.min((int) resamplePos, pendingFrames);
         if (consumed > 1) consumed--;

@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.18: pulido (menos trabajo/frame, audio float, biblioteca 1 lectura, sidebar premium, 48dp).
 # v2.17: frameskip real en el núcleo (ORANGE_DS_FRAMESKIP) + audio
 # con más colchón y estiramiento anti-underrun.
 # v2.16: portadas online solo al pedirlas, cámara DSi en vivo, filtro HD Suave+, compartir progreso RA, 4 skins nuevas (12 temas); sidebar de v2.15 conservada.
@@ -522,7 +523,7 @@ if 'OrangeRenderSkipped' not in s:
                   'extern bool AbortFrame;\nextern bool OrangeRenderSkipped; // ORANGE_DS_FRAMESKIP', 1)
     open(p, 'w').write(s)
 p = 'core/src/GPU3D.cpp'; s = open(p).read()
-if 'bool OrangeRenderSkipped;' not in s:
+if 'bool OrangeRenderSkipped' not in s:  # v2.18: idempotente (antes duplicaba en cada corrida)
     s = s.replace('bool AbortFrame;',
                   'bool AbortFrame;\nbool OrangeRenderSkipped = false; // ORANGE_DS_FRAMESKIP', 1)
     open(p, 'w').write(s)

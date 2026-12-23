@@ -103,6 +103,11 @@ public class MainActivity extends Activity {
     private final java.util.Map<String, List<String>> tagsCache =
             new java.util.HashMap<>();
     private java.util.Set<String> stateFileNames = null;
+    // v2.18: tamaños .sav/estados de una sola lectura de carpeta por
+    // refresco; antes cada tarjeta y la firma hacían exists()/length()
+    // por juego (10 estados + .sav) en el hilo de la interfaz.
+    private java.util.Map<String, Long> saveFileSizes = null;
+    private java.util.Map<String, Long> stateFileSizes = null;
     private static final java.text.SimpleDateFormat LAST_PLAYED_FMT =
             new java.text.SimpleDateFormat("d MMM yyyy", new Locale("es"));
     private String query = "";
@@ -270,7 +275,10 @@ public class MainActivity extends Activity {
             }
             root.setPadding(dp(12) + left, dp(8) + top, dp(12) + right, dp(8) + bottom);
             if (drawer != null)
-                drawer.setPadding(dp(14) + left, dp(12) + top, dp(14), dp(12) + bottom);
+                // v2.18: también el inset derecho (notch en horizontal
+                // del otro lado) y el inferior de gestos/botones.
+                drawer.setPadding(dp(14) + left, dp(12) + top,
+                        dp(14) + right, dp(12) + bottom);
             return insets;
         });
 
@@ -284,7 +292,7 @@ public class MainActivity extends Activity {
         styleMainButton(menuButton);
         menuButton.setTextSize(18);
         menuButton.setOnClickListener(v -> setDrawerOpen(true, true));
-        topBar.addView(menuButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        topBar.addView(menuButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         LinearLayout titleBox = new LinearLayout(this);
         titleBox.setOrientation(LinearLayout.VERTICAL);
@@ -322,7 +330,7 @@ public class MainActivity extends Activity {
             startActivityForResult(i, REQ_IMPORT_ROM);
         });
         topBar.addView(add, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)));
         root.addView(topBar);
 
         // Buscador compacto; orden y vista están solo en la barra lateral.
@@ -336,7 +344,7 @@ public class MainActivity extends Activity {
         search.setTextColor(Color.WHITE);
         search.setHintTextColor(theme.textFaint);
         search.setSingleLine(true);
-        search.setMinHeight(dp(44));
+        search.setMinHeight(dp(48));
         search.setTextSize(15);
         search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         search.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -372,7 +380,7 @@ public class MainActivity extends Activity {
             search.setText("");
             refresh();
         });
-        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         clearLp.setMargins(dp(6), 0, 0, 0);
         searchRow.addView(clearSearch, clearLp);
         root.addView(searchRow);
@@ -425,7 +433,16 @@ public class MainActivity extends Activity {
 
         drawer = new LinearLayout(this);
         drawer.setOrientation(LinearLayout.VERTICAL);
-        drawer.setBackgroundColor(theme.surface);
+        // v2.18 diseño propio premium: degradado carbón del tema con
+        // borde de acento y esquinas redondeadas solo del lado que
+        // mira a la biblioteca; nada de pantalla de Ajustes de Android.
+        GradientDrawable drawerBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{theme.surface, theme.bg});
+        float dr = dp(18);
+        drawerBg.setCornerRadii(new float[]{0, 0, dr, dr, dr, dr, 0, 0});
+        drawerBg.setStroke(dp(1), theme.accentArgb(90));
+        drawer.setBackground(drawerBg);
         drawer.setPadding(dp(14), dp(12), dp(14), dp(12));
         drawer.setVisibility(View.GONE);
         drawer.setElevation(dp(16));
@@ -740,7 +757,7 @@ public class MainActivity extends Activity {
         styleChip(b, false);
         b.setOnClickListener(listener);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
         lp.setMargins(0, 0, 0, dp(4));
         row.addView(b, lp);
         return b;
@@ -760,7 +777,7 @@ public class MainActivity extends Activity {
                 : Gravity.CENTER);
         b.setPadding(dp(12), dp(5), dp(12), dp(5));
         b.setMinWidth(dp(40));
-        b.setMinHeight(inDrawer ? dp(44) : dp(36));
+        b.setMinHeight(inDrawer ? dp(48) : dp(40));
         GradientDrawable bg = new GradientDrawable();
         // Seleccionado: tinte translúcido + borde de acento, nunca un
         // cuadro naranja sólido.
@@ -929,7 +946,7 @@ public class MainActivity extends Activity {
         long played = prefs.getLong("played_" + rom.getName(), 0);
         info.setText("⏱ " + formatPlaytime(playtimeOf(rom.getName()))
                 + " · Estados " + stateCountOf(rom) + "/10 · "
-                + (savFileOf(rom).exists() ? ".sav ✓" : "sin .sav")
+                + (hasSav(rom) ? ".sav ✓" : "sin .sav")
                 + (played > 0 ? " · " + formatLastPlayed(played) : ""));
         info.setTextColor(theme.textMuted);
         info.setTextSize(12);
@@ -1124,10 +1141,15 @@ public class MainActivity extends Activity {
     private void refresh(boolean force) {
         File[] files = romsDir.listFiles((d, n) -> isRomName(n));
         if (files == null) files = new File[0];
-        String[] stateNames = statesDir.list();
-        stateFileNames = stateNames == null
-                ? java.util.Collections.emptySet()
-                : new java.util.HashSet<>(Arrays.asList(stateNames));
+        File[] stateFiles = statesDir.listFiles();
+        stateFileSizes = new java.util.HashMap<>();
+        if (stateFiles != null)
+            for (File sf : stateFiles) stateFileSizes.put(sf.getName(), sf.length());
+        stateFileNames = stateFileSizes.keySet();
+        File[] saveFiles = savesDir.listFiles();
+        saveFileSizes = new java.util.HashMap<>();
+        if (saveFiles != null)
+            for (File sf : saveFiles) saveFileSizes.put(sf.getName(), sf.length());
         StringBuilder sig = new StringBuilder(256 + files.length * 96);
         sig.append(query).append('|').append(sortMode).append('|')
                 .append(filterMode).append('|').append(tagFilter).append('|')
@@ -1145,15 +1167,13 @@ public class MainActivity extends Activity {
                     .append(':').append(prefs.getString("tags_" + f.getName(), ""));
             // Al volver del emulador, la tarjeta debe reflejar .sav y estados
             // nuevos sin reconstruir cuando nada cambió.
-            File sav = savFileOf(f);
-            sig.append(":sav=").append(sav.exists()
-                    ? sav.length() + ":" + sav.lastModified() : "-");
+            Long savLen = saveFileSizes.get(baseNameOf(f) + ".sav");
+            sig.append(":sav=").append(savLen == null ? "-" : savLen);
             String base = baseNameOf(f);
             for (int i = 1; i <= 10; i++) {
-                String name = base + ".state" + i;
+                Long stLen = stateFileSizes.get(base + ".state" + i);
                 sig.append(":st").append(i).append('=')
-                        .append(stateFileNames.contains(name)
-                                ? new File(statesDir, name).length() : -1);
+                        .append(stLen == null ? -1 : stLen);
             }
         }
         File[] covers = coversDir.listFiles();
@@ -1303,10 +1323,16 @@ public class MainActivity extends Activity {
                 + " · ⏱ " + formatPlaytime(playtimeOf(rom.getName()));
     }
 
+    private boolean hasSav(File rom) {
+        java.util.Map<String, Long> m = saveFileSizes;
+        return m != null ? m.containsKey(baseNameOf(rom) + ".sav")
+                : savFileOf(rom).exists();
+    }
+
     private String gameSaveLine(File rom) {
         long played = prefs.getLong("played_" + rom.getName(), 0);
         return "Estados " + stateCountOf(rom) + "/10 · "
-                + (savFileOf(rom).exists() ? ".sav ✓" : "sin .sav")
+                + (hasSav(rom) ? ".sav ✓" : "sin .sav")
                 + (played > 0 ? " · último: " + formatLastPlayed(played) : " · nuevo");
     }
 
@@ -1445,8 +1471,8 @@ public class MainActivity extends Activity {
         play.setTextColor(theme.accentSoft);
         play.setTextSize(13);
         play.setOnClickListener(v -> play(rom));
-        actions.addView(play, new LinearLayout.LayoutParams(0, dp(40), 1));
-        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(44), dp(40));
+        actions.addView(play, new LinearLayout.LayoutParams(0, dp(48), 1));
+        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         menuLp.setMargins(dp(4), 0, 0, 0);
         actions.addView(cardMenuButton(rom), menuLp);
         card.addView(actions);
