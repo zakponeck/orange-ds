@@ -24,6 +24,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -58,7 +59,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-// Orange DS v2.12: pulido (temas propios Naranja/Medianoche/Bosque/Uva, área táctil mínima 48 dp aunque el control se achique, textos sin recorte, insets con teclado/notch, biblioteca por presupuesto de tiempo y menos asignaciones por frame en Canvas/GL/HUD); sobre v2.11: voz PCM real, presentación OpenGL ES 3.0, RA local en juego, diagnóstico STUN/NAT, intento estados DSi; sobre v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
+// Orange DS v2.14: diseño compacto premium (barra lateral deslizable con Continuar/accesos/ajustes, biblioteca arriba, botones chicos neutros sin cuadros naranjas; al importar o escanear ROMs se pasa a Todos, se limpia la búsqueda, se avisa el nombre y la ROM nueva queda resaltada arriba). Conserva v2.13 y sobre v2.12/v2.11: voz PCM real, presentación OpenGL ES 3.0, RA local en juego, diagnóstico STUN/NAT, intento estados DSi; sobre v2.10: ABI efectiva/página 16 KB, perfil Auto por gama, Commons 1.27.1/IO 2.22.0 y créditos en Ajustes; sobre v2.7: universal arm64-v8a/x86_64 con JIT y armeabi-v7a/x86 con intérprete, defaults gama baja; sobre v2.6: inicio Continuar/accesos, filtros DS/DSi/etiquetas, cuadrícula/lista, menú visible y escaneo de carpeta; sobre v2.5 rendimiento/audio y v2.4 sala multijugador; v2.3: sonido y pantallas; sobre v2.2: notas/guía, WebDAV, RetroAchievements (perfil), editor .sav; sobre v2.1: pulido de biblioteca/ajustes/diálogos sobre v2.0; biblioteca fluida sin refrescos repetidos, insets seguros y ajustes consistentes; buscador sin acentos, portadas en segundo plano, favoritos, recientes,
 // ROM .nds/.dsi/.ids (sueltas o en .zip/.rar/.7z), sistema/DSi del usuario, trucos Action Replay,
 // respaldo .sav/ZIP por juego, slot GBA y ajustes completos por juego.
 // Núcleo melonDS GPL-3.0 (ver docs/LICENCIAS.md). Sin juegos ni archivos Nintendo incluidos.
@@ -76,6 +77,23 @@ public class MainActivity extends Activity {
     private Button favoriteQuickButton;
     private Button settingsQuickButton;
     private Button clearSearchButton;
+    private Button allQuickButton;
+    private Button dsQuickButton;
+    private Button dsiQuickButton;
+    private Button drawerSortButton;
+    private Button drawerViewButton;
+    private FrameLayout rootFrame;
+    private LinearLayout drawer;
+    private View drawerScrim;
+    private View drawerEdge;
+    private EditText searchEdit;
+    private TextView importNotice;
+    private boolean drawerOpen = false;
+    // ROM recién importada/escaneada: se resalta y se pone arriba un rato
+    // para que Brandon la vea sí o sí tras importar, aunque hubiera filtro.
+    private final java.util.Set<String> highlightedRoms = new java.util.HashSet<>();
+    private long highlightUntil = 0;
+    private volatile java.util.List<String> pendingRevealNames = null;
     private File romsDir, coversDir, savesDir, statesDir, systemDir, gbaDir;
     private SharedPreferences prefs;
     private UiTheme theme = UiTheme.of(0);
@@ -172,21 +190,29 @@ public class MainActivity extends Activity {
         systemDir = new File(getFilesDir(), "system"); systemDir.mkdirs();
         gbaDir = new File(getFilesDir(), "gba"); gbaDir.mkdirs();
 
+        // v2.14: biblioteca arriba. Barra superior compacta + buscador +
+        // filtros y la cuadrícula manda; Continuar, accesos y ajustes
+        // viven en la barra lateral deslizable (☰ o deslizar desde el
+        // borde izquierdo), sin botones enormes ni cuadros naranjas.
+        FrameLayout frame = new FrameLayout(this);
+        rootFrame = frame;
+        frame.setBackgroundColor(theme.bg);
         LinearLayout root = new LinearLayout(this);
         rootView = root;
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(theme.bg);
-        root.setPadding(dp(16), dp(20), dp(16), dp(12));
-        // Insets reales: con navegación por botones o gestos, el crédito y
-        // la biblioteca nunca quedan tapados por la barra del sistema.
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
+        root.setPadding(dp(12), dp(8), dp(12), dp(8));
+        frame.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        // Insets reales: con navegación por botones o gestos, la
+        // biblioteca y la barra lateral nunca quedan tapadas.
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
             int left, top, right, bottom;
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars()
                         | WindowInsets.Type.displayCutout());
-                // v2.12: el teclado también cuenta; sin esto tapaba el
-                // buscador y las últimas tarjetas al escribir.
                 int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
                 left = bars.left; top = bars.top; right = bars.right;
                 bottom = Math.max(bars.bottom, ime);
@@ -196,92 +222,82 @@ public class MainActivity extends Activity {
                 right = insets.getSystemWindowInsetRight();
                 bottom = insets.getSystemWindowInsetBottom();
             }
-            v.setPadding(dp(16) + left, dp(20) + top, dp(16) + right, dp(12) + bottom);
+            root.setPadding(dp(12) + left, dp(8) + top, dp(12) + right, dp(8) + bottom);
+            if (drawer != null)
+                drawer.setPadding(dp(14) + left, dp(12) + top, dp(14), dp(12) + bottom);
             return insets;
         });
 
-        ScrollView pageScroll = new ScrollView(this);
-        libraryScroll = pageScroll;
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        pageScroll.addView(page);
-        root.addView(pageScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT));
+        // Barra superior compacta: ☰ | título/conteo | + ROM
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        Button menuButton = new Button(this);
+        menuButton.setText("☰");
+        menuButton.setContentDescription("Abrir barra lateral: continuar, accesos y ajustes");
+        styleMainButton(menuButton);
+        menuButton.setTextSize(18);
+        menuButton.setOnClickListener(v -> setDrawerOpen(true, true));
+        topBar.addView(menuButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        titleBox.setPadding(dp(10), 0, dp(8), 0);
         TextView title = new TextView(this);
-        title.setText("🍊 Orange DS  v" + appVersionName());
-        title.setTextColor(theme.accent);
-        title.setTextSize(28);
+        title.setText("Orange DS  v" + appVersionName());
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(19);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        title.setMaxLines(2);
-        title.setLineSpacing(0, 1.05f);
-        page.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Continúa donde ibas o entra a tu biblioteca DS/DSi.");
-        subtitle.setTextColor(theme.textMuted);
-        subtitle.setTextSize(14);
-        subtitle.setLineSpacing(0, 1.15f);
-        // Texto completo: sin recorte con puntos suspensivos.
-        subtitle.setPadding(0, dp(2), 0, dp(8));
-        page.addView(subtitle);
-
-        continueBox = new LinearLayout(this);
-        continueBox.setOrientation(LinearLayout.VERTICAL);
-        page.addView(continueBox);
-
-        HorizontalScrollView quickScroll = new HorizontalScrollView(this);
-        quickScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout quickRow = new LinearLayout(this);
-        quickRow.setOrientation(LinearLayout.HORIZONTAL);
-        quickRow.setPadding(0, dp(8), 0, dp(2));
-        recentQuickButton = quickAction(quickRow, "🕘 Recientes", v -> {
-            setLibraryFilter("recent", "");
-            sortMode = 0;
-            prefs.edit().putInt("sort", sortMode).apply();
-            updateSortLabel();
-            refresh();
-            scrollLibraryToTop();
-        });
-        favoriteQuickButton = quickAction(quickRow, "★ Favoritos", v -> {
-            setLibraryFilter("fav", "");
-            refresh();
-            scrollLibraryToTop();
-        });
-        scanButton = quickAction(quickRow, "🔎 Escanear", v -> startScanFolder());
-        quickAction(quickRow, "👥 Multijugador", v -> openMultiplayerHome());
-        settingsQuickButton = quickAction(quickRow, "⚙ Ajustes", v -> {
-            boolean show = settingsPanel.getVisibility() != View.VISIBLE;
-            settingsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-            styleChip(settingsQuickButton, show);
-            if (show) settingsPanel.requestFocus();
-        });
-        quickScroll.addView(quickRow);
-        page.addView(quickScroll);
-
+        title.setMaxLines(1);
+        titleBox.addView(title);
         countLabel = new TextView(this);
         countLabel.setTextColor(theme.textMuted);
-        countLabel.setTextSize(14);
-        countLabel.setLineSpacing(0, 1.15f);
-        // Texto completo aunque el filtro/etiqueta sea largo.
-        countLabel.setPadding(0, dp(8), 0, dp(8));
-        countLabel.setText("⏳ Cargando biblioteca…");
-        page.addView(countLabel);
+        countLabel.setTextSize(12);
+        countLabel.setMaxLines(2);
+        countLabel.setLineSpacing(0, 1.1f);
+        countLabel.setText("Cargando biblioteca…");
+        titleBox.addView(countLabel);
+        topBar.addView(titleBox, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
+        Button add = new Button(this);
+        addButton = add;
+        add.setText("+ ROM");
+        add.setContentDescription("Agregar ROM .nds, .dsi o .ids, o un .zip, .rar o .7z que las contenga");
+        styleMainButton(add);
+        add.setTextColor(theme.accentSoft);
+        add.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        add.setOnClickListener(v -> {
+            if (importing) { toast("Ya hay una importación en curso…"); return; }
+            setDrawerOpen(false, false);
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, REQ_IMPORT_ROM);
+        });
+        topBar.addView(add, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)));
+        root.addView(topBar);
+
+        // Buscador compacto + orden/vista chicos (también están en la barra lateral).
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchRow.setPadding(0, dp(8), 0, 0);
         EditText search = new EditText(this);
-        search.setHint("🔎 Buscar juego o etiqueta…");
+        searchEdit = search;
+        search.setHint("Buscar juego o etiqueta…");
         search.setTextColor(Color.WHITE);
         search.setHintTextColor(theme.textFaint);
         search.setSingleLine(true);
-        search.setMinHeight(dp(52));
-        search.setTextSize(16);
+        search.setMinHeight(dp(44));
+        search.setTextSize(15);
         search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-        search.setPadding(dp(14), dp(10), dp(14), dp(10));
+        search.setPadding(dp(12), dp(8), dp(12), dp(8));
         GradientDrawable searchBg = new GradientDrawable();
         searchBg.setColor(theme.surface);
-        searchBg.setCornerRadius(dp(12));
-        searchBg.setStroke(dp(1), theme.accentArgb(120));
+        searchBg.setCornerRadius(dp(10));
+        searchBg.setStroke(dp(1), theme.accentArgb(70));
         search.setBackground(searchBg);
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
@@ -296,9 +312,6 @@ public class MainActivity extends Activity {
             public void afterTextChanged(Editable s) {}
         });
         search.setContentDescription("Buscar juego o etiqueta en la biblioteca");
-        LinearLayout searchRow = new LinearLayout(this);
-        searchRow.setOrientation(LinearLayout.HORIZONTAL);
-        searchRow.setGravity(Gravity.CENTER_VERTICAL);
         searchRow.addView(search, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         clearSearchButton = new Button(this);
@@ -313,40 +326,12 @@ public class MainActivity extends Activity {
             search.setText("");
             refresh();
         });
-        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(52), dp(52));
-        clearLp.setMargins(dp(8), 0, 0, 0);
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        clearLp.setMargins(dp(6), 0, 0, 0);
         searchRow.addView(clearSearch, clearLp);
-        page.addView(searchRow);
-
-        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
-        filterScroll.setHorizontalScrollBarEnabled(false);
-        filterRow = new LinearLayout(this);
-        filterRow.setOrientation(LinearLayout.HORIZONTAL);
-        filterRow.setPadding(0, dp(8), 0, dp(2));
-        filterScroll.addView(filterRow);
-        page.addView(filterScroll);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(6), 0, dp(4));
-        Button add = new Button(this);
-        addButton = add;
-        add.setText("➕ Agregar ROM");
-        add.setContentDescription("Agregar ROM .nds, .dsi o .ids, o un .zip, .rar o .7z que las contenga");
-        styleMainButton(add);
-        add.setOnClickListener(v -> {
-            if (importing) { toast("Ya hay una importación en curso…"); return; }
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            i.addCategory(Intent.CATEGORY_OPENABLE);
-            i.setType("*/*");
-            startActivityForResult(i, REQ_IMPORT_ROM);
-        });
-        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f);
-        addLp.setMargins(0, 0, dp(4), 0);
-        row.addView(add, addLp);
         sortButton = new Button(this);
         styleMainButton(sortButton);
+        sortButton.setTextSize(12);
         updateSortLabel();
         sortButton.setContentDescription("Cambiar el orden de la biblioteca");
         sortButton.setOnClickListener(v -> {
@@ -354,12 +339,13 @@ public class MainActivity extends Activity {
             prefs.edit().putInt("sort", sortMode).apply();
             updateSortLabel(); refresh();
         });
-        LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        sortLp.setMargins(dp(4), 0, dp(4), 0);
-        row.addView(sortButton, sortLp);
+        LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44));
+        sortLp.setMargins(dp(6), 0, 0, 0);
+        searchRow.addView(sortButton, sortLp);
         viewButton = new Button(this);
         styleMainButton(viewButton);
+        viewButton.setTextSize(15);
         updateViewLabel();
         viewButton.setContentDescription("Cambiar entre cuadrícula y lista");
         viewButton.setOnClickListener(v -> {
@@ -367,49 +353,202 @@ public class MainActivity extends Activity {
             prefs.edit().putInt("library_view", viewMode).apply();
             updateViewLabel(); refresh();
         });
-        LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f);
-        viewLp.setMargins(dp(4), 0, 0, 0);
-        row.addView(viewButton, viewLp);
-        page.addView(row);
+        LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        viewLp.setMargins(dp(6), 0, 0, 0);
+        searchRow.addView(viewButton, viewLp);
+        root.addView(searchRow);
+
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setPadding(0, dp(8), 0, dp(2));
+        filterScroll.addView(filterRow);
+        root.addView(filterScroll);
+
+        // Aviso de ROM importada: nombre visible hasta tocarlo.
+        importNotice = new TextView(this);
+        importNotice.setVisibility(View.GONE);
+        importNotice.setTextColor(theme.accentSoft);
+        importNotice.setTextSize(13);
+        importNotice.setLineSpacing(0, 1.15f);
+        importNotice.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable noticeBg = new GradientDrawable();
+        noticeBg.setColor(theme.accentArgb(28));
+        noticeBg.setCornerRadius(dp(10));
+        noticeBg.setStroke(dp(1), theme.accentArgb(140));
+        importNotice.setBackground(noticeBg);
+        importNotice.setContentDescription("ROM importada; tocar para ocultar el aviso");
+        importNotice.setOnClickListener(v -> {
+            importNotice.setVisibility(View.GONE);
+            highlightedRoms.clear();
+            refresh();
+        });
+        LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        noticeLp.setMargins(0, dp(6), 0, dp(2));
+        root.addView(importNotice, noticeLp);
+
+        // La biblioteca manda: ocupa todo el resto de la pantalla.
+        ScrollView pageScroll = new ScrollView(this);
+        libraryScroll = pageScroll;
+        grid = new GridLayout(this);
+        grid.setColumnCount(2);
+        grid.setPadding(0, dp(6), 0, dp(10));
+        pageScroll.addView(grid, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(pageScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+        // ---- Barra lateral deslizable ----
+        drawerScrim = new View(this);
+        drawerScrim.setBackgroundColor(Color.argb(150, 0, 0, 0));
+        drawerScrim.setVisibility(View.GONE);
+        drawerScrim.setContentDescription("Cerrar barra lateral");
+        drawerScrim.setOnClickListener(v -> setDrawerOpen(false, true));
+        frame.addView(drawerScrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        drawer = new LinearLayout(this);
+        drawer.setOrientation(LinearLayout.VERTICAL);
+        drawer.setBackgroundColor(theme.surface);
+        drawer.setPadding(dp(14), dp(12), dp(14), dp(12));
+        drawer.setVisibility(View.GONE);
+        drawer.setElevation(dp(16));
+        int drawerW = Math.min(dp(300),
+                (int) (getResources().getDisplayMetrics().widthPixels * 0.86f));
+        FrameLayout.LayoutParams drawerLp = new FrameLayout.LayoutParams(
+                drawerW, FrameLayout.LayoutParams.MATCH_PARENT);
+        drawerLp.gravity = Gravity.START;
+        frame.addView(drawer, drawerLp);
+        // Deslizar la barra hacia la izquierda para cerrarla.
+        final float[] drawerDownX = {0};
+        drawer.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
+                drawerDownX[0] = e.getRawX();
+            else if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP
+                    && drawerDownX[0] - e.getRawX() > dp(56))
+                setDrawerOpen(false, true);
+            return false;
+        });
+
+        ScrollView drawerScroll = new ScrollView(this);
+        LinearLayout drawerBox = new LinearLayout(this);
+        drawerBox.setOrientation(LinearLayout.VERTICAL);
+        drawerScroll.addView(drawerBox);
+        drawer.addView(drawerScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+        TextView drawerTitle = new TextView(this);
+        drawerTitle.setText("Orange DS  v" + appVersionName());
+        drawerTitle.setTextColor(Color.WHITE);
+        drawerTitle.setTextSize(18);
+        drawerTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        drawerBox.addView(drawerTitle);
+        TextView drawerSub = new TextView(this);
+        drawerSub.setText("Biblioteca DS/DSi · toca fuera o desliza para cerrar");
+        drawerSub.setTextColor(theme.textMuted);
+        drawerSub.setTextSize(12);
+        drawerSub.setPadding(0, dp(2), 0, dp(10));
+        drawerBox.addView(drawerSub);
+
+        continueBox = new LinearLayout(this);
+        continueBox.setOrientation(LinearLayout.VERTICAL);
+        drawerBox.addView(continueBox);
+
+        drawerBox.addView(drawerSection("Biblioteca"));
+        allQuickButton = quickAction(drawerBox, "▦  Todos", v -> {
+            setLibraryFilter("all", "");
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
+        });
+        recentQuickButton = quickAction(drawerBox, "🕘  Recientes", v -> {
+            setLibraryFilter("recent", "");
+            sortMode = 0;
+            prefs.edit().putInt("sort", sortMode).apply();
+            updateSortLabel();
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
+        });
+        favoriteQuickButton = quickAction(drawerBox, "★  Favoritos", v -> {
+            setLibraryFilter("fav", "");
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
+        });
+        dsQuickButton = quickAction(drawerBox, "DS", v -> {
+            setLibraryFilter("ds", "");
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
+        });
+        dsiQuickButton = quickAction(drawerBox, "DSi", v -> {
+            setLibraryFilter("dsi", "");
+            setDrawerOpen(false, true);
+            refresh(); scrollLibraryToTop();
+        });
+        drawerSortButton = quickAction(drawerBox, "", v -> {
+            sortMode = (sortMode + 1) % 5;
+            prefs.edit().putInt("sort", sortMode).apply();
+            updateSortLabel(); refresh();
+        });
+        drawerViewButton = quickAction(drawerBox, "", v -> {
+            viewMode = viewMode == 0 ? 1 : 0;
+            prefs.edit().putInt("library_view", viewMode).apply();
+            updateViewLabel(); refresh();
+        });
+        updateSortLabel();
+        updateViewLabel();
+
+        drawerBox.addView(drawerSection("Juegos"));
+        quickAction(drawerBox, "➕  Agregar ROM", v -> {
+            if (addButton != null) addButton.performClick();
+        });
+        scanButton = quickAction(drawerBox, "🔎  Escanear carpeta", v -> {
+            setDrawerOpen(false, false);
+            startScanFolder();
+        });
+        quickAction(drawerBox, "👥  Multijugador", v -> {
+            setDrawerOpen(false, false);
+            openMultiplayerHome();
+        });
+
+        drawerBox.addView(drawerSection("Ajustes"));
+        settingsQuickButton = quickAction(drawerBox, "⚙  Ajustes de inicio y biblioteca", v -> {
+            boolean show = settingsPanel.getVisibility() != View.VISIBLE;
+            settingsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            styleChip(settingsQuickButton, show);
+        });
 
         settingsPanel = new LinearLayout(this);
         settingsPanel.setOrientation(LinearLayout.VERTICAL);
-        settingsPanel.setPadding(dp(12), dp(10), dp(12), dp(12));
+        settingsPanel.setPadding(dp(10), dp(8), dp(10), dp(10));
         GradientDrawable settingsBg = new GradientDrawable();
-        settingsBg.setColor(theme.surface);
-        settingsBg.setCornerRadius(dp(14));
-        settingsBg.setStroke(dp(1), theme.accentArgb(140));
+        settingsBg.setColor(theme.bg);
+        settingsBg.setCornerRadius(dp(12));
+        settingsBg.setStroke(dp(1), theme.accentArgb(70));
         settingsPanel.setBackground(settingsBg);
         settingsPanel.setVisibility(View.GONE);
-        TextView settingsTitle = new TextView(this);
-        settingsTitle.setText("⚙ Ajustes de inicio y biblioteca");
-        settingsTitle.setTextColor(theme.accentSoft);
-        settingsTitle.setTextSize(16);
-        settingsTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        settingsPanel.addView(settingsTitle);
         Button system = settingsButton(settingsPanel,
                 "🧩 Sistema / DSi (BIOS, firmware, NAND…)");
         system.setContentDescription("Archivos de sistema DS y DSi aportados por ti");
-        system.setOnClickListener(v -> systemDialog());
-        Button scanSettings = settingsButton(settingsPanel,
-                "🔎 Escanear una carpeta en busca de ROMs");
-        scanSettings.setOnClickListener(v -> startScanFolder());
+        system.setOnClickListener(v -> { setDrawerOpen(false, false); systemDialog(); });
         Button resetLibrary = settingsButton(settingsPanel,
                 "↺ Restablecer búsqueda, filtros y orden");
         resetLibrary.setOnClickListener(v -> {
             query = "";
-            search.setText("");
+            if (searchEdit != null) searchEdit.setText("");
             setLibraryFilter("all", "");
             sortMode = 0;
             prefs.edit().putInt("sort", sortMode).apply();
             updateSortLabel();
+            setDrawerOpen(false, true);
             refresh();
             toast("Biblioteca restablecida");
         });
         Button themeButton = settingsButton(settingsPanel,
-                "🎨 Tema de la interfaz: " + theme.name()
-                + " (tocar cambia: Naranja, Medianoche, Bosque, Uva)");
+                "🎨 Tema: " + theme.name() + " (tocar cambia)");
         themeButton.setContentDescription("Cambiar el tema de colores de Orange DS");
         themeButton.setOnClickListener(v -> {
             int next = (theme.index + 1) % UiTheme.NAMES.length;
@@ -421,13 +560,10 @@ public class MainActivity extends Activity {
         settingsNote.setText("La vista, el orden y el filtro se guardan. "
                 + "Escanear importa copias a Orange DS; tus archivos originales no se tocan.\n\n"
                 + "Este equipo: " + DeviceCompat.summary(this) + ".\n"
-                + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
-                + "Núcleo melonDS de Arisotura y colaboradores, bajo GPL-3.0. "
-                + "Sin juegos ni BIOS incluidos: usa tus propias copias.\n"
-                + "El tema se aplica a biblioteca, tarjetas, ajustes y "
-                + "controles; los diálogos del sistema quedan naranjas.");
+                + "Temas: " + String.join(", ", UiTheme.NAMES) + ". "
+                + "El tema se aplica a biblioteca, tarjetas, ajustes y controles.");
         settingsNote.setTextColor(theme.textMuted);
-        settingsNote.setTextSize(13);
+        settingsNote.setTextSize(12);
         settingsNote.setLineSpacing(0, 1.2f);
         settingsNote.setPadding(dp(2), dp(8), dp(2), 0);
         settingsPanel.addView(settingsNote);
@@ -435,28 +571,41 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         settingsLp.setMargins(0, dp(4), 0, dp(4));
-        page.addView(settingsPanel, settingsLp);
-
-        grid = new GridLayout(this);
-        grid.setColumnCount(2);
-        grid.setPadding(0, dp(8), 0, dp(8));
-        page.addView(grid, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+        drawerBox.addView(settingsPanel, settingsLp);
 
         TextView credit = new TextView(this);
-        credit.setText("Toca un juego para jugar · ⋮ o toque largo: favorito, etiquetas, portada, ajustes, trucos y respaldos.\n"
+        credit.setText("Toca un juego para jugar · ⋮ o toque largo: favorito, etiquetas, portada, ajustes, trucos y respaldos.\n\n"
                 + "Orange DS por zakponeck · vargvikernes05@gmail.com\n"
                 + "Núcleo melonDS de Arisotura y colaboradores (GPL-3.0) · RAR con junrar (UnRAR) · "
                 + "7z con Apache Commons Compress (Apache-2.0). Sin juegos ni BIOS incluidos.");
         credit.setTextColor(theme.textFaint);
         credit.setTextSize(12);
         credit.setLineSpacing(0, 1.2f);
-        credit.setGravity(Gravity.CENTER);
-        page.addView(credit);
+        credit.setPadding(0, dp(14), 0, dp(6));
+        drawerBox.addView(credit);
 
-        setContentView(root);
-        root.requestApplyInsets();
+        // Borde izquierdo invisible: deslizar hacia la derecha abre la barra.
+        View edge = new View(this);
+        drawerEdge = edge;
+        edge.setContentDescription("Deslizar para abrir la barra lateral");
+        final float[] edgeDownX = {0};
+        edge.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
+                edgeDownX[0] = e.getRawX();
+            else if (e.getActionMasked() == android.view.MotionEvent.ACTION_MOVE
+                    && e.getRawX() - edgeDownX[0] > dp(36)) {
+                setDrawerOpen(true, true);
+                return true;
+            }
+            return true;
+        });
+        FrameLayout.LayoutParams edgeLp = new FrameLayout.LayoutParams(
+                dp(14), FrameLayout.LayoutParams.MATCH_PARENT);
+        edgeLp.gravity = Gravity.START;
+        frame.addView(edge, edgeLp);
+
+        setContentView(frame);
+        frame.requestApplyInsets();
         root.post(() -> refresh());
     }
 
@@ -474,6 +623,10 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (drawerOpen) {
+            setDrawerOpen(false, true);
+            return;
+        }
         if (!query.isEmpty() && clearSearchButton != null) {
             clearSearchButton.performClick();
             return;
@@ -496,20 +649,65 @@ public class MainActivity extends Activity {
     }
 
     private void styleMainButton(Button b) {
+        // v2.14 compacto premium: superficie neutra oscura, borde fino,
+        // sin relleno naranja y sin botones enormes.
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(15);
-        b.setLineSpacing(0, 1.12f);
-        // Texto completo: el botón crece en alto si la letra es grande.
+        b.setTextSize(14);
+        b.setLineSpacing(0, 1.1f);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(12), dp(10), dp(12), dp(10));
-        b.setMinWidth(dp(48));
-        b.setMinHeight(dp(52));
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setMinWidth(dp(40));
+        b.setMinHeight(dp(40));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.button);
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), theme.accentArgb(180));
+        bg.setColor(theme.surface);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), theme.accentArgb(64));
         b.setBackground(bg);
+    }
+
+    private TextView drawerSection(String text) {
+        TextView t = new TextView(this);
+        t.setText(text.toUpperCase(Locale.ROOT));
+        t.setTextColor(theme.textFaint);
+        t.setTextSize(11);
+        t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        t.setLetterSpacing(0.08f);
+        t.setPadding(dp(2), dp(14), dp(2), dp(6));
+        return t;
+    }
+
+    /** Barra lateral deslizable: entra/sale con animación y velo. */
+    private void setDrawerOpen(boolean open, boolean animate) {
+        if (drawer == null || drawerScrim == null) return;
+        drawerOpen = open;
+        if (drawerEdge != null)
+            drawerEdge.setVisibility(open ? View.GONE : View.VISIBLE);
+        int w = drawer.getWidth() > 0 ? drawer.getWidth() : dp(300);
+        drawer.animate().cancel();
+        if (open) {
+            drawerScrim.setVisibility(View.VISIBLE);
+            drawer.setVisibility(View.VISIBLE);
+            if (animate) {
+                drawer.setTranslationX(-w);
+                drawer.animate().translationX(0).setDuration(220).start();
+            } else {
+                drawer.setTranslationX(0);
+            }
+            drawer.requestFocus();
+        } else if (animate && drawer.getVisibility() == View.VISIBLE) {
+            drawer.animate().translationX(-w).setDuration(200)
+                    .withEndAction(() -> {
+                        if (!drawerOpen) {
+                            drawer.setVisibility(View.GONE);
+                            drawerScrim.setVisibility(View.GONE);
+                        }
+                    }).start();
+        } else {
+            drawer.setTranslationX(0);
+            drawer.setVisibility(View.GONE);
+            drawerScrim.setVisibility(View.GONE);
+        }
     }
 
 
@@ -525,57 +723,66 @@ public class MainActivity extends Activity {
     private GradientDrawable panelBackground(int color, int strokeAlpha) {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(color);
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), theme.accentArgb(strokeAlpha));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), theme.accentArgb(Math.min(strokeAlpha, 72)));
         return bg;
     }
 
     private Button quickAction(LinearLayout row, String text,
                                View.OnClickListener listener) {
+        // Fila compacta de la barra lateral (no botón enorme).
         Button b = new Button(this);
         b.setText(text);
+        b.setTag("drawer");
         b.setContentDescription(text.replaceAll("^[^A-Za-zÁÉÍÓÚáéíóú]+", ""));
-        styleMainButton(b);
-        b.setMinWidth(dp(112));
+        styleChip(b, false);
         b.setOnClickListener(listener);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, dp(8), 0);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        lp.setMargins(0, 0, 0, dp(4));
         row.addView(b, lp);
         return b;
     }
 
     private void styleChip(Button b, boolean selected) {
         if (b == null) return;
+        boolean inDrawer = "drawer".equals(b.getTag());
         b.setAllCaps(false);
-        b.setTextColor(selected ? theme.onAccent : Color.WHITE);
-        b.setTextSize(14);
+        b.setTextColor(selected ? theme.accentSoft : Color.WHITE);
+        b.setTextSize(inDrawer ? 14 : 13);
         b.setMaxLines(2);
         b.setLineSpacing(0, 1.1f);
         b.setTypeface(selected ? android.graphics.Typeface.DEFAULT_BOLD
                 : android.graphics.Typeface.DEFAULT);
-        b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(12), dp(8), dp(12), dp(8));
-        b.setMinWidth(dp(48));
-        b.setMinHeight(dp(48));
+        b.setGravity(inDrawer ? Gravity.START | Gravity.CENTER_VERTICAL
+                : Gravity.CENTER);
+        b.setPadding(dp(12), dp(5), dp(12), dp(5));
+        b.setMinWidth(dp(40));
+        b.setMinHeight(inDrawer ? dp(44) : dp(36));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(selected ? theme.accent : theme.button);
-        bg.setCornerRadius(dp(24));
-        bg.setStroke(dp(1), theme.accentArgb(selected ? 255 : 150));
+        // Seleccionado: tinte translúcido + borde de acento, nunca un
+        // cuadro naranja sólido.
+        bg.setColor(selected ? theme.accentArgb(34) : theme.surface);
+        bg.setCornerRadius(dp(inDrawer ? 10 : 18));
+        bg.setStroke(dp(1), theme.accentArgb(selected ? 170 : 56));
         b.setBackground(bg);
         b.setSelected(selected);
     }
 
     private void updateSortLabel() {
-        if (sortButton == null) return;
-        sortButton.setText("Orden: " + new String[]{
-                "Recientes", "Nombre", "Tamaño", "Favoritos", "Tiempo"}[sortMode]);
+        String name = new String[]{
+                "Recientes", "Nombre", "Tamaño", "Favoritos", "Tiempo"}[sortMode];
+        if (sortButton != null) sortButton.setText("⇅ " + name);
+        if (drawerSortButton != null)
+            drawerSortButton.setText("⇅  Orden: " + name);
     }
 
     private void updateViewLabel() {
         if (viewButton != null)
-            viewButton.setText(viewMode == 0 ? "▦ Cuadrícula" : "☰ Lista");
+            viewButton.setText(viewMode == 0 ? "▦" : "☰");
+        if (drawerViewButton != null)
+            drawerViewButton.setText(viewMode == 0
+                    ? "▦  Vista: cuadrícula" : "☰  Vista: lista");
     }
 
     private void setLibraryFilter(String mode, String tag) {
@@ -587,8 +794,11 @@ public class MainActivity extends Activity {
     }
 
     private void updateQuickSelection() {
+        styleChip(allQuickButton, "all".equals(filterMode) && tagFilter.isEmpty());
         styleChip(recentQuickButton, "recent".equals(filterMode) && tagFilter.isEmpty());
         styleChip(favoriteQuickButton, "fav".equals(filterMode) && tagFilter.isEmpty());
+        styleChip(dsQuickButton, "ds".equals(filterMode) && tagFilter.isEmpty());
+        styleChip(dsiQuickButton, "dsi".equals(filterMode) && tagFilter.isEmpty());
         if (scanButton != null) styleChip(scanButton, false);
     }
 
@@ -666,7 +876,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, dp(8), 0);
+            lp.setMargins(0, 0, dp(6), 0);
             filterRow.addView(chip, lp);
         }
         java.util.TreeMap<String, String> tags = new java.util.TreeMap<>();
@@ -684,7 +894,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, dp(8), 0);
+            lp.setMargins(0, 0, dp(6), 0);
             filterRow.addView(chip, lp);
         }
         updateQuickSelection();
@@ -712,20 +922,20 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(10), dp(10), dp(10), dp(10));
-        card.setBackground(panelBackground(theme.surfaceAlt, 190));
+        card.setPadding(dp(8), dp(8), dp(8), dp(8));
+        card.setBackground(panelBackground(theme.bg, 120));
         ImageView cover = new ImageView(this);
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        cover.setBackgroundColor(theme.button);
+        cover.setBackgroundColor(theme.surfaceAlt);
         cover.setContentDescription("Portada de " + baseNameOf(rom).replace('_', ' '));
-        card.addView(cover, new LinearLayout.LayoutParams(dp(92), dp(76)));
+        card.addView(cover, new LinearLayout.LayoutParams(dp(64), dp(56)));
         bindCover(cover, rom);
 
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(12), 0, dp(8), 0);
         TextView label = new TextView(this);
-        label.setText("▶ Continuar jugando");
+        label.setText("▶ CONTINUAR JUGANDO");
         label.setTextColor(theme.accentSoft);
         label.setTextSize(13);
         label.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -733,7 +943,7 @@ public class MainActivity extends Activity {
         TextView name = new TextView(this);
         name.setText(baseNameOf(rom).replace('_', ' '));
         name.setTextColor(Color.WHITE);
-        name.setTextSize(17);
+        name.setTextSize(15);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         name.setMaxLines(3);
         name.setLineSpacing(0, 1.12f);
@@ -757,19 +967,20 @@ public class MainActivity extends Activity {
         play.setContentDescription("Continuar " + baseNameOf(rom).replace('_', ' '));
         styleMainButton(play);
         play.setTextSize(20);
-        play.setOnClickListener(v -> play(rom));
-        card.addView(play, new LinearLayout.LayoutParams(dp(56), dp(52)));
+        play.setOnClickListener(v -> { setDrawerOpen(false, false); play(rom); });
+        play.setTextColor(theme.accentSoft);
+        card.addView(play, new LinearLayout.LayoutParams(dp(44), dp(44)));
         Button menu = new Button(this);
         menu.setText("⋮");
         menu.setContentDescription("Opciones de " + baseNameOf(rom).replace('_', ' '));
         styleMainButton(menu);
         menu.setTextSize(22);
         menu.setOnClickListener(v -> gameMenu(rom));
-        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(52), dp(52));
-        menuLp.setMargins(dp(6), 0, 0, 0);
+        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        menuLp.setMargins(dp(4), 0, 0, 0);
         card.addView(menu, menuLp);
         card.setContentDescription("Continuar " + baseNameOf(rom).replace('_', ' '));
-        card.setOnClickListener(v -> play(rom));
+        card.setOnClickListener(v -> { setDrawerOpen(false, false); play(rom); });
         card.setOnLongClickListener(v -> { gameMenu(rom); return true; });
         continueBox.addView(card);
     }
@@ -836,7 +1047,7 @@ public class MainActivity extends Activity {
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
         // Rotación: insets/notch nuevos y columnas según el nuevo ancho.
-        if (rootView != null) rootView.requestApplyInsets();
+        if (rootFrame != null) rootFrame.requestApplyInsets();
         if (grid != null) grid.post(() -> refresh(false));
     }
 
@@ -944,6 +1155,8 @@ public class MainActivity extends Activity {
         sig.append(query).append('|').append(sortMode).append('|')
                 .append(filterMode).append('|').append(tagFilter).append('|')
                 .append(viewMode).append('|')
+                .append(highlightedRoms).append(':')
+                .append(System.currentTimeMillis() < highlightUntil).append('|')
                 .append(getResources().getDisplayMetrics().widthPixels);
         java.util.Arrays.sort(files, Comparator.comparing(File::getName));
         for (File f : files) {
@@ -1006,6 +1219,15 @@ public class MainActivity extends Activity {
             return a.getName().compareToIgnoreCase(b.getName());
         };
         games.sort(cmp);
+        // ROM recién importada arriba y resaltada: visible sin buscarla.
+        if (!highlightedRoms.isEmpty()
+                && System.currentTimeMillis() < highlightUntil) {
+            games.sort((a, b) -> {
+                boolean ha = highlightedRoms.contains(a.getName());
+                boolean hb = highlightedRoms.contains(b.getName());
+                return ha == hb ? 0 : (ha ? -1 : 1);
+            });
+        }
 
         String countText = games.size() + " de " + files.length
                 + (files.length == 1 ? " juego" : " juegos")
@@ -1015,16 +1237,16 @@ public class MainActivity extends Activity {
         countLabel.setText(countText);
         int widthPx = getResources().getDisplayMetrics().widthPixels;
         int cols = viewMode == 1 ? 1
-                : Math.max(2, Math.min(5, widthPx / dp(180)));
+                : Math.max(2, Math.min(5, widthPx / dp(168)));
         if (games.isEmpty()) {
             LinearLayout emptyBox = new LinearLayout(this);
             emptyBox.setOrientation(LinearLayout.VERTICAL);
             emptyBox.setGravity(Gravity.CENTER_HORIZONTAL);
-            emptyBox.setPadding(dp(18), dp(28), dp(18), dp(28));
+            emptyBox.setPadding(dp(16), dp(22), dp(16), dp(22));
             GradientDrawable emptyBg = new GradientDrawable();
             emptyBg.setColor(theme.surface);
-            emptyBg.setCornerRadius(dp(16));
-            emptyBg.setStroke(dp(1), theme.accentArgb(140));
+            emptyBg.setCornerRadius(dp(12));
+            emptyBg.setStroke(dp(1), theme.accentArgb(64));
             emptyBox.setBackground(emptyBg);
             TextView empty = new TextView(this);
             empty.setText(files.length == 0
@@ -1033,7 +1255,7 @@ public class MainActivity extends Activity {
                             + (query.isEmpty() ? "" : " y «" + query + "»")
                             + ".\nPrueba con Todos, menos palabras o borra la búsqueda.");
             empty.setTextColor(theme.textMuted);
-            empty.setTextSize(16);
+            empty.setTextSize(15);
             empty.setLineSpacing(0, 1.2f);
             empty.setGravity(Gravity.CENTER);
             emptyBox.addView(empty);
@@ -1055,7 +1277,7 @@ public class MainActivity extends Activity {
             eaLp.setMargins(0, dp(14), 0, 0);
             emptyBox.addView(emptyAction, eaLp);
             GridLayout.LayoutParams emptyLp = new GridLayout.LayoutParams();
-            emptyLp.width = Math.max(dp(200), widthPx - dp(32));
+            emptyLp.width = Math.max(dp(200), widthPx - dp(24));
             emptyLp.columnSpec = GridLayout.spec(0, cols);
             emptyBox.setLayoutParams(emptyLp);
             grid.setColumnCount(cols);
@@ -1063,8 +1285,8 @@ public class MainActivity extends Activity {
             return;
         }
         grid.setColumnCount(cols);
-        int cardW = viewMode == 1 ? widthPx - dp(32) - dp(8)
-                : (widthPx - dp(32) - cols * dp(8)) / cols;
+        int cardW = viewMode == 1 ? widthPx - dp(24) - dp(6)
+                : (widthPx - dp(24) - cols * dp(6)) / cols;
         // Tarjetas por presupuesto de tiempo (v2.12): se agregan las que
         // quepan en ~8 ms por cuadro y se sigue en el siguiente vsync,
         // en vez de tandas fijas de 24 cada 16 ms. Biblioteca chica:
@@ -1116,9 +1338,33 @@ public class MainActivity extends Activity {
         menu.setText("⋮");
         menu.setContentDescription("Opciones de " + baseNameOf(rom).replace('_', ' '));
         styleMainButton(menu);
-        menu.setTextSize(22);
+        menu.setTextSize(19);
         menu.setOnClickListener(v -> gameMenu(rom));
         return menu;
+    }
+
+    private boolean isHighlighted(File rom) {
+        return highlightedRoms.contains(rom.getName())
+                && System.currentTimeMillis() < highlightUntil;
+    }
+
+    private GradientDrawable cardBackground(File rom) {
+        if (!isHighlighted(rom)) return panelBackground(theme.surface, 72);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.accentArgb(30));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(2), theme.accent);
+        return bg;
+    }
+
+    private TextView newBadge() {
+        TextView badge = new TextView(this);
+        badge.setText("NUEVO · recién importado");
+        badge.setTextColor(theme.accentSoft);
+        badge.setTextSize(11);
+        badge.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        badge.setPadding(0, dp(2), 0, 0);
+        return badge;
     }
 
     private View card(File rom, int cardW) {
@@ -1128,26 +1374,28 @@ public class MainActivity extends Activity {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(8), dp(8), dp(8), dp(8));
-            card.setBackground(panelBackground(theme.surface, 120));
+            card.setTag(rom.getName());
+            card.setPadding(dp(7), dp(7), dp(7), dp(7));
+            card.setBackground(cardBackground(rom));
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
             lp.width = cardW;
-            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            lp.setMargins(dp(3), dp(3), dp(3), dp(3));
             card.setLayoutParams(lp);
 
             ImageView cover = new ImageView(this);
             cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
             cover.setBackgroundColor(theme.surfaceAlt);
             cover.setContentDescription("Portada de " + baseNameOf(rom).replace('_', ' '));
-            card.addView(cover, new LinearLayout.LayoutParams(dp(88), dp(76)));
+            card.addView(cover, new LinearLayout.LayoutParams(dp(72), dp(62)));
             bindCover(cover, rom);
 
             LinearLayout texts = new LinearLayout(this);
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setPadding(dp(12), 0, dp(8), 0);
-            TextView name = cardText(displayName, Color.WHITE, 15, true);
+            TextView name = cardText(displayName, Color.WHITE, 14, true);
             name.setMaxLines(4);
             texts.addView(name);
+            if (isHighlighted(rom)) texts.addView(newBadge());
             texts.addView(cardText(gameMetaLine(rom), theme.textMuted, 12, false));
             texts.addView(cardText(gameSaveLine(rom), theme.textFaint, 12, false));
             String tags = tagsText(rom);
@@ -1162,11 +1410,12 @@ public class MainActivity extends Activity {
             play.setText("▶");
             play.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' '));
             styleMainButton(play);
-            play.setTextSize(18);
+            play.setTextColor(theme.accentSoft);
+            play.setTextSize(16);
             play.setOnClickListener(v -> play(rom));
-            card.addView(play, new LinearLayout.LayoutParams(dp(52), dp(52)));
-            LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(52), dp(52));
-            menuLp.setMargins(dp(6), 0, 0, 0);
+            card.addView(play, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            menuLp.setMargins(dp(4), 0, 0, 0);
             card.addView(cardMenuButton(rom), menuLp);
             card.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' ')
                     + (fav ? ", favorito" : "") + ". Botón ⋮ para opciones");
@@ -1177,28 +1426,30 @@ public class MainActivity extends Activity {
         }
 
         LinearLayout card = new LinearLayout(this);
+        card.setTag(rom.getName());
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(8), dp(8), dp(8), dp(8));
-        card.setBackground(panelBackground(theme.surface, 120));
+        card.setPadding(dp(7), dp(7), dp(7), dp(7));
+        card.setBackground(cardBackground(rom));
         GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
         lp.width = cardW;
-        lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
         card.setLayoutParams(lp);
 
         ImageView cover = new ImageView(this);
         cover.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(96)));
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         cover.setBackgroundColor(theme.surfaceAlt);
         cover.setContentDescription("Portada de " + baseNameOf(rom).replace('_', ' '));
         card.addView(cover);
         bindCover(cover, rom);
 
-        TextView name = cardText(displayName, Color.WHITE, 14, true);
+        TextView name = cardText(displayName, Color.WHITE, 13, true);
         name.setMaxLines(4);
-        name.setMinHeight(dp(42));
-        name.setPadding(0, dp(6), 0, 0);
+        name.setMinHeight(dp(34));
+        name.setPadding(0, dp(5), 0, 0);
         card.addView(name);
+        if (isHighlighted(rom)) card.addView(newBadge());
         card.addView(cardText(gameMetaLine(rom), theme.textMuted, 12, false));
         card.addView(cardText(gameSaveLine(rom), theme.textFaint, 12, false));
         String tags = tagsText(rom);
@@ -1209,15 +1460,17 @@ public class MainActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setPadding(0, dp(8), 0, 0);
+        actions.setPadding(0, dp(6), 0, 0);
         Button play = new Button(this);
         play.setText("▶ Jugar");
         play.setContentDescription("Jugar " + baseNameOf(rom).replace('_', ' '));
         styleMainButton(play);
+        play.setTextColor(theme.accentSoft);
+        play.setTextSize(13);
         play.setOnClickListener(v -> play(rom));
-        actions.addView(play, new LinearLayout.LayoutParams(0, dp(48), 1));
-        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(52), dp(48));
-        menuLp.setMargins(dp(6), 0, 0, 0);
+        actions.addView(play, new LinearLayout.LayoutParams(0, dp(40), 1));
+        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(44), dp(40));
+        menuLp.setMargins(dp(4), 0, 0, 0);
         actions.addView(cardMenuButton(rom), menuLp);
         card.addView(actions);
 
@@ -1594,7 +1847,7 @@ public class MainActivity extends Activity {
         b.setText(text);
         styleMainButton(b);
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        b.setPadding(dp(12), dp(7), dp(12), dp(7));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -2311,11 +2564,11 @@ public class MainActivity extends Activity {
         importing = busy;
         if (addButton != null) {
             addButton.setEnabled(!busy);
-            addButton.setText(busy ? "⏳ Importando…" : "➕ Agregar ROM");
+            addButton.setText(busy ? "⏳" : "+ ROM");
         }
         if (scanButton != null) {
             scanButton.setEnabled(!busy);
-            scanButton.setText(busy ? "⏳ Escaneando…" : "🔎 Escanear");
+            scanButton.setText(busy ? "⏳  Escaneando…" : "🔎  Escanear carpeta");
             styleChip(scanButton, false);
         }
     }
@@ -2391,10 +2644,10 @@ public class MainActivity extends Activity {
                             small.setPixel(tileX * 8 + x + 1, tileY * 8 + y,
                                     hi == 0 ? Color.TRANSPARENT : palette[hi]);
                         }
-            // Fondo naranja oscuro detrás del icono transparente + escala nítida.
+            // Fondo neutro oscuro detrás del icono transparente + escala nítida.
             Bitmap big = Bitmap.createBitmap(256, 192, Bitmap.Config.ARGB_8888);
             android.graphics.Canvas cv = new android.graphics.Canvas(big);
-            cv.drawColor(theme.surfaceAlt);
+            cv.drawColor(theme.surface);
             android.graphics.Paint paint = new android.graphics.Paint();
             paint.setFilterBitmap(false);
             cv.drawBitmap(small, null, new android.graphics.Rect(32, 0, 224, 192), paint);
@@ -2477,6 +2730,7 @@ public class MainActivity extends Activity {
                         : "Descomprimiendo " + name + "…");
                 runBusy("import-rom", () -> {
                     List<String> added = importRom(uri, name);
+                    pendingRevealNames = new ArrayList<>(added);
                     return added.size() == 1
                             ? "ROM agregada: " + added.get(0)
                             : "ROMs agregadas (" + added.size() + "): "
@@ -2618,26 +2872,70 @@ public class MainActivity extends Activity {
                          java.util.concurrent.Callable<String> task,
                          String errorPrefix, String errorFile, Runnable afterUi) {
         if (importing) { toast("Ya hay una importación en curso…"); return; }
+        pendingRevealNames = null;
         setImporting(true);
         new Thread(() -> {
             String msg;
+            boolean ok = true;
             try {
                 msg = task.call();
             } catch (Throwable e) {
                 // Ni un Error (p. ej. una librería ausente) debe dejar la
                 // biblioteca bloqueada en «Importando…».
+                ok = false;
                 msg = errorPrefix + (e instanceof Exception
                         ? friendlyError((Exception) e, errorFile)
                         : e.getClass().getSimpleName());
             }
             final String m = msg;
+            final boolean success = ok;
             runOnUiThread(() -> {
                 setImporting(false);
-                toast(m);
-                refresh();
+                java.util.List<String> reveal = pendingRevealNames;
+                pendingRevealNames = null;
+                if (success && reveal != null && !reveal.isEmpty()) {
+                    revealImportedRoms(reveal, m);
+                } else {
+                    toast(m);
+                    refresh();
+                }
                 if (afterUi != null && !destroyed && !isFinishing()) afterUi.run();
             });
         }, threadName).start();
+    }
+
+    /**
+     * Tras importar/escanear, la ROM nueva se ve sí o sí: filtro Todos,
+     * búsqueda y etiqueta limpias, aviso con el nombre, tarjeta resaltada
+     * y puesta arriba de la biblioteca.
+     */
+    private void revealImportedRoms(java.util.List<String> names, String msg) {
+        highlightedRoms.clear();
+        highlightedRoms.addAll(names);
+        highlightUntil = System.currentTimeMillis() + 90_000;
+        if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+        query = "";
+        if (searchEdit != null && searchEdit.getText().length() > 0)
+            searchEdit.setText("");
+        if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+        setLibraryFilter("all", "");
+        setDrawerOpen(false, false);
+        if (importNotice != null) {
+            StringBuilder shown = new StringBuilder();
+            int show = Math.min(3, names.size());
+            for (int i = 0; i < show; i++) {
+                if (i > 0) shown.append(", ");
+                shown.append(baseNameOf(new File(names.get(i))).replace('_', ' '));
+            }
+            if (names.size() > show)
+                shown.append(" y ").append(names.size() - show).append(" más");
+            importNotice.setText("✓ En tu biblioteca (Todos): " + shown
+                    + "  ·  tocar para ocultar");
+            importNotice.setVisibility(View.VISIBLE);
+        }
+        toast(msg);
+        refresh();
+        scrollLibraryToTop();
     }
 
     private void copyStream(InputStream in, OutputStream out) throws IOException {
@@ -2782,6 +3080,7 @@ public class MainActivity extends Activity {
                 failed++;
             }
         }
+        pendingRevealNames = new ArrayList<>(addedNames);
         StringBuilder msg = new StringBuilder("Escaneo listo: ");
         msg.append(added).append(added == 1 ? " ROM nueva" : " ROMs nuevas");
         if (existing > 0) msg.append(" · ").append(existing).append(" ya estaban");

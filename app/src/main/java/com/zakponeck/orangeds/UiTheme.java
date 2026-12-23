@@ -3,12 +3,12 @@ package com.zakponeck.orangeds;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 
-// Orange DS v2.12: temas propios de la interfaz (biblioteca, tarjetas,
+// Orange DS v2.14: temas propios de la interfaz (biblioteca, tarjetas,
 // ajustes y controles). Todos oscuros a propósito: el texto blanco y los
 // controles semitransparentes sobre el juego se leen igual en cualquiera.
-// El tema 0 es el naranja histórico, color por color, para que quien no
-// toque nada vea exactamente la misma app de siempre. Los diálogos del
-// sistema conservan el estilo naranja de styles.xml.
+// El tema 0 ya no es el naranja histórico de cuadros: es carbón neutro
+// premium y el naranja queda solo como acento (texto/borde), sin
+// rellenos naranjas. Los demás temas/skins de v2.13 se conservan.
 final class UiTheme {
     static final String[] NAMES = {
             "Naranja", "Medianoche", "Bosque", "Uva", "Cereza", "Océano",
@@ -103,13 +103,13 @@ final class UiTheme {
                         Color.rgb(255, 138, 216), Color.rgb(255, 200, 238),
                         Color.rgb(236, 214, 230), Color.rgb(192, 160, 184),
                         Color.rgb(42, 8, 32));
-            default: // 0 Naranja histórico, sin cambios
+            default: // 0 Naranja: carbón neutro, naranja solo de acento
                 return new UiTheme(0,
-                        Color.rgb(24, 16, 10), Color.rgb(16, 10, 6),
-                        Color.rgb(43, 30, 20), Color.rgb(58, 36, 18),
-                        Color.rgb(74, 44, 18), Color.rgb(52, 36, 22),
+                        Color.rgb(16, 16, 19), Color.rgb(10, 10, 12),
+                        Color.rgb(27, 27, 32), Color.rgb(36, 36, 42),
+                        Color.rgb(35, 35, 41), Color.rgb(30, 30, 36),
                         Color.rgb(255, 150, 40), Color.rgb(255, 190, 120),
-                        Color.rgb(220, 205, 190), Color.rgb(170, 155, 140),
+                        Color.rgb(201, 201, 207), Color.rgb(142, 142, 150),
                         Color.rgb(35, 20, 8));
         }
     }
