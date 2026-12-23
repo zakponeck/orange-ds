@@ -125,6 +125,17 @@ public class EmulatorActivity extends Activity {
     private AudioFocusRequest audioFocusRequest;
     private volatile boolean audioFocusHeld = false;
     private volatile boolean audioBroken = false;
+    // v2.22 diagnóstico/recuperación audio: si la pista no avanza o el
+    // núcleo entrega silencio, se ve en Ajustes/HUD y se recrea sola
+    // con otra configuración en vez de quedarse muda.
+    private volatile int outputRate = OUTPUT_RATE;
+    private volatile int audioConfigIdx = 0;
+    private volatile String audioConfigLabel = "";
+    private volatile long audioSamplesIn = 0;
+    private volatile int audioPeak = 0;
+    private volatile long audioHeadLast = -1;
+    private volatile int audioStuckChecks = 0;
+    private volatile boolean audioRecoveredToast = false;
     private String romPath;
     private File saveFile;
     private SharedPreferences prefs;
@@ -405,23 +416,23 @@ public class EmulatorActivity extends Activity {
         top.setMotionEventSplittingEnabled(true);
         top.setClipChildren(false);
         top.setClipToPadding(false);
-        Button btnL = btn("L", L, 64, 48, "btn_l", "L");
+        Button btnL = btn("L", L, 56, 48, "btn_l", "L");
         registerCluster("L", "Botón L", btnL); top.addView(btnL);
         View spacer = new View(this);
         top.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
-        Button micBtn = btn("🎤", MIC, 48, 48, "btn_mic", "mic");
+        Button micBtn = btn("🎤", MIC, 44, 48, "btn_mic", "mic");
         registerCluster("mic", "Micrófono", micBtn);
         micBtn.setContentDescription("Ruido de micrófono (soplido)");
         top.addView(micBtn);
-        Button swapBtn = btn("⇄", SWAP, 48, 48, "btn_swap", "swap");
+        Button swapBtn = btn("⇄", SWAP, 44, 48, "btn_swap", "swap");
         registerCluster("swap", "Intercambiar pantallas", swapBtn);
         swapBtn.setContentDescription("Intercambiar pantallas");
         top.addView(swapBtn);
-        Button lidBtn = btn("▭", LID, 48, 48, "btn_lid", "lid");
+        Button lidBtn = btn("▭", LID, 44, 48, "btn_lid", "lid");
         registerCluster("lid", "Tapa", lidBtn);
         lidBtn.setContentDescription("Cerrar tapa (mantener)");
         top.addView(lidBtn);
-        Button macroBtn = plainBtn("M▶", 48, 48);
+        Button macroBtn = plainBtn("M▶", 44, 48);
         registerEditableButton("btn_macro", "Macro", macroBtn, "macro");
         registerCluster("macro", "Macro", macroBtn);
         macroBtn.setOnTouchListener((v, e) -> editMode
@@ -432,7 +443,7 @@ public class EmulatorActivity extends Activity {
             else runMacro();
         });
         top.addView(macroBtn);
-        Button menu = plainBtn("⚙", 56, 48);
+        Button menu = plainBtn("⚙", 48, 48);
         menu.setContentDescription("Abrir ajustes del juego");
         registerEditableButton("btn_menu", "Menú ⚙", menu, "menu");
         registerCluster("menu", "Menú ⚙", menu);
@@ -444,7 +455,7 @@ public class EmulatorActivity extends Activity {
         top.addView(menu);
         View spacer2 = new View(this);
         top.addView(spacer2, new LinearLayout.LayoutParams(0, 1, 1));
-        Button btnR = btn("R", R, 64, 48, "btn_r", "R");
+        Button btnR = btn("R", R, 56, 48, "btn_r", "R");
         registerCluster("R", "Botón R", btnR); top.addView(btnR);
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
@@ -472,10 +483,10 @@ public class EmulatorActivity extends Activity {
         center.setMotionEventSplittingEnabled(true);
         center.setClipChildren(false);
         center.setClipToPadding(false);
-        center.addView(btn("SELECT", SELECT, 84, 48, "btn_select", "center"));
+        center.addView(btn("SELECT", SELECT, 78, 48, "btn_select", "center"));
         View gap = new View(this);
         center.addView(gap, new LinearLayout.LayoutParams(1, dp(6)));
-        center.addView(btn("START", START, 84, 48, "btn_start", "center"));
+        center.addView(btn("START", START, 78, 48, "btn_start", "center"));
         registerCluster("center", "SELECT / START", center);
         controls.addView(center, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -993,7 +1004,28 @@ public class EmulatorActivity extends Activity {
 
     private void applyControlLayout() {
         if (rootView != null) disableClipping(rootView);
+        // v2.22: el acomodo vertical guardado de versiones viejas
+        // solapaba SELECT/Y y tapaba el HUD (captura Metal Slug).
+        // Una sola migración por perfil: se limpia solo portrait,
+        // landscape conserva su acomodo. Perfiles siguen separados.
+        if ("port".equals(orientKey())
+                && !prefs.getBoolean("ctrl_port_v222_" + ctrlProfile, false)) {
+            SharedPreferences.Editor ed = prefs.edit();
+            String pre = "ctrl2_p" + ctrlProfile + "_port_";
+            for (String k : prefs.getAll().keySet())
+                if (k.startsWith(pre)) ed.remove(k);
+            ed.putBoolean("ctrl_port_v222_" + ctrlProfile, true).apply();
+        }
         float globalScale = globalCtrlScale();
+        // En vertical, cruceta+diamante+centro deben caber sin solape:
+        // escala global acotada al ancho real (412dp típico -> ~0,92).
+        if ("port".equals(orientKey()) && rootView != null
+                && rootView.getWidth() > 0) {
+            float needDp = 156 + 156 + 86 + 24;
+            float availDp = rootView.getWidth()
+                    / getResources().getDisplayMetrics().density;
+            globalScale = Math.min(globalScale, Math.max(0.62f, availDp / needDp));
+        }
         float globalAlpha = globalCtrlAlpha();
         for (java.util.Map.Entry<String, View> entry : clusters.entrySet()) {
             String key = entry.getKey();
@@ -1582,6 +1614,27 @@ public class EmulatorActivity extends Activity {
                 Rect bounds = editIndividual
                         ? visualBounds(target) : clusterVisualBounds(key, target);
                 clampViewToRoot(target, bounds, parentScale);
+                // v2.22 snap suave: cerca del centro horizontal o de
+                // los bordes seguros se pega con guía (se ve alineado
+                // al mover, sin solapes raros).
+                if (rootView != null && rootView.getWidth() > 0) {
+                    Rect b2 = editIndividual ? visualBounds(target)
+                            : clusterVisualBounds(key, target);
+                    int cx = (b2.left + b2.right) / 2;
+                    int mid = rootView.getWidth() / 2;
+                    float div = Math.max(0.05f, parentScale);
+                    if (Math.abs(cx - mid) < dp(10))
+                        target.setTranslationX(target.getTranslationX()
+                                + (mid - cx) / div);
+                    else if (Math.abs(b2.left - safeLeft - dp(6)) < dp(10))
+                        target.setTranslationX(target.getTranslationX()
+                                + (safeLeft + dp(6) - b2.left) / div);
+                    else if (Math.abs(b2.right - (rootView.getWidth()
+                            - safeRight - dp(6))) < dp(10))
+                        target.setTranslationX(target.getTranslationX()
+                                + (rootView.getWidth() - safeRight - dp(6)
+                                - b2.right) / div);
+                }
                 updateEditorLabel();
             }
         } else if (action == MotionEvent.ACTION_POINTER_UP) {
@@ -3879,6 +3932,10 @@ public class EmulatorActivity extends Activity {
         requestAudioFocus();
         if (!createAudioTrack())
             toast("Audio no disponible en este momento: el juego sigue en silencio");
+        if (!audioOn)
+            toast("🔇 Audio silenciado en este juego: actívalo en ⚙ Ajustes → Audio");
+        else if (streamVolumePct() == 0)
+            toast("🔇 Volumen multimedia en 0: sube con los botones del teléfono");
 
         running = true;
         updateKeepScreenOn();
@@ -3972,6 +4029,26 @@ public class EmulatorActivity extends Activity {
         }
     }
 
+    private int streamVolumePct() {
+        try {
+            if (audioManager == null) return -1;
+            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            return max > 0 ? Math.round(cur * 100f / max) : -1;
+        } catch (Exception e) { return -1; }
+    }
+
+    private String audioDiag() {
+        String state = audio == null ? "sin pista"
+                : audio.getPlayState() == AudioTrack.PLAYSTATE_PLAYING
+                ? "sonando" : "pausada";
+        return audioConfigLabel + " · " + state + " · foco "
+                + (audioFocusHeld ? "sí" : "no") + " · " + audioRouteLabel()
+                + " · vol. tel. " + streamVolumePct() + "% · pico "
+                + audioPeak + (audioPeak == 0 && audioSamplesIn > 32768
+                ? " (el núcleo entrega silencio)" : "");
+    }
+
     private boolean createAudioTrack() {
         try {
             if (audio != null) {
@@ -3979,22 +4056,40 @@ public class EmulatorActivity extends Activity {
                 try { audio.release(); } catch (Exception ignored) {}
                 audio = null;
             }
-            int minBuf = AudioTrack.getMinBufferSize(OUTPUT_RATE,
+            // v2.22: configuraciones en cascada. La anterior (48 kHz +
+            // LOW_LATENCY + buffer 64 KB) en algunos equipos crea la
+            // pista pero no suena; el watchdog rota a la siguiente.
+            int nativeRate = OUTPUT_RATE;
+            try {
+                String prop = audioManager != null ? audioManager.getProperty(
+                        AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE) : null;
+                if (prop != null) nativeRate = Integer.parseInt(prop);
+            } catch (Exception ignored) {}
+            int rate; int perf; int bufMult; String label;
+            switch (audioConfigIdx % 3) {
+                case 1: rate = 48000; perf = AudioTrack.PERFORMANCE_MODE_NONE;
+                    bufMult = 4; label = "48 kHz normal"; break;
+                case 2: rate = 44100; perf = AudioTrack.PERFORMANCE_MODE_LOW_LATENCY;
+                    bufMult = 2; label = "44,1 kHz baja latencia"; break;
+                default: rate = nativeRate > 0 ? nativeRate : OUTPUT_RATE;
+                    perf = AudioTrack.PERFORMANCE_MODE_NONE;
+                    bufMult = 4; label = rate + " Hz nativo"; break;
+            }
+            outputRate = rate;
+            audioConfigLabel = label;
+            int minBuf = AudioTrack.getMinBufferSize(rate,
                     AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            if (minBuf <= 0) minBuf = 8192;
             audio = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                     .setAudioFormat(new AudioFormat.Builder()
-                            .setSampleRate(OUTPUT_RATE)
+                            .setSampleRate(rate)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    // v2.17: colchón mayor (antes 32 KB ≈ 170 ms); en
-                    // escenas pesadas la cola se vaciaba y el audio se
-                    // distorsionaba por underrun. Baja latencia se
-                    // conserva como modo, el tamaño da aire.
-                    .setBufferSizeInBytes(Math.max(minBuf * 4, 65536))
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .setBufferSizeInBytes(Math.max(minBuf * bufMult, 65536))
+                    .setPerformanceMode(perf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
             if (audio.getState() != AudioTrack.STATE_INITIALIZED)
@@ -4003,6 +4098,8 @@ public class EmulatorActivity extends Activity {
             audio.play();
             audioFramesWritten = Integer.toUnsignedLong(
                     audio.getPlaybackHeadPosition());
+            audioHeadLast = audioFramesWritten;
+            audioStuckChecks = 0;
             pendingFrames = 0;
             pendingOutFrames = 0;
             resamplePos = 0;
@@ -4025,7 +4122,10 @@ public class EmulatorActivity extends Activity {
         if (!audioFocusHeld) requestAudioFocus();
         if (audio == null || audioBroken
                 || audio.getState() != AudioTrack.STATE_INITIALIZED) {
-            createAudioTrack();
+            if (!createAudioTrack()) {
+                audioConfigIdx++;
+                createAudioTrack();
+            }
             return;
         }
         if (audio.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
@@ -4035,9 +4135,29 @@ public class EmulatorActivity extends Activity {
                 audioFramesWritten = Integer.toUnsignedLong(
                         audio.getPlaybackHeadPosition());
             } catch (Exception e) {
+                audioConfigIdx++;
                 createAudioTrack();
             }
+            return;
         }
+        // Watchdog v2.22: hay muestras del núcleo pero la cabeza de
+        // reproducción no avanza = pista muda (ruta/foco/config).
+        // Se recrea con la siguiente configuración, sin tocar FPS.
+        long head = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
+        if (audioSamplesIn > 0 && head == audioHeadLast) {
+            if (++audioStuckChecks >= 2) {
+                audioStuckChecks = 0;
+                audioConfigIdx++;
+                if (createAudioTrack() && !audioRecoveredToast) {
+                    audioRecoveredToast = true;
+                    runOnUiThread(() -> toast("🔊 Audio recuperado: "
+                            + audioConfigLabel + " · " + audioRouteLabel()));
+                }
+            }
+        } else {
+            audioStuckChecks = 0;
+        }
+        audioHeadLast = head;
     }
 
     private int maxAutoSkip() {
@@ -4250,6 +4370,8 @@ public class EmulatorActivity extends Activity {
                 if (batteryTempTenths > 0)
                     hud.append(String.format(Locale.US, " · %.1f°C", batteryTempTenths / 10.0));
                 if (thermalLimited) hud.append(" · calor: salto auto");
+                if (!audioOn) hud.append(" · 🔇 silencio en ajustes");
+                else if (streamVolumePct() == 0) hud.append(" · 🔇 vol. 0");
                 String nextHud = hud.toString();
                 boolean hudChanged = !nextHud.equals(hudText);
                 hudText = nextHud;
@@ -4331,6 +4453,11 @@ public class EmulatorActivity extends Activity {
     private void writeAudio(short[] in, int count, short[] out) {
         int inFrames = count / 2;
         if (inFrames <= 0) return;
+        audioSamplesIn += inFrames;
+        for (int i = 0; i < count; i += 16) {
+            int v = Math.abs((int) in[i]);
+            if (v > audioPeak) audioPeak = v;
+        }
         flushPendingOut();
         long queued = audioFramesWritten
                 - Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
@@ -4348,14 +4475,14 @@ public class EmulatorActivity extends Activity {
         System.arraycopy(in, 0, pendingAudio, pendingFrames * 2, inFrames * 2);
         pendingFrames += inFrames;
 
-        double base = (double) inputRate / OUTPUT_RATE * speedFactor;
+        double base = (double) inputRate / outputRate * speedFactor;
         // Ajuste fino de reloj v2.17: cola objetivo ~150 ms (antes
         // 100) y estiramiento asimétrico: si la cola se está vaciando
         // porque el núcleo va lento, se consume hasta 2% más despacio
         // (tono apenas perceptible) en vez de quedarse sin muestras y
         // distorsionar por underrun; si sobra cola, máximo +0,6% para
         // no deformar el tono como el viejo -16%/+6%.
-        double target = 7200.0; // ~150 ms de cola
+        double target = outputRate * 0.15; // ~150 ms de cola
         double err = (queued - target) / target;
         double adj = err < 0
                 ? Math.max(-0.02, err * 0.03)
@@ -4572,6 +4699,7 @@ public class EmulatorActivity extends Activity {
         Button skipBtn = settingsBtn(box, null);
         Button audioBtn = settingsBtn(box, null);
         Button volumeBtn = settingsBtn(box, null);
+        Button audioTestBtn = settingsBtn(box, null);
         Button jitBtn = settingsBtn(box, null);
         Button jitBlockBtn = settingsBtn(box, null);
         Button threadedBtn = settingsBtn(box, null);
@@ -4633,7 +4761,7 @@ public class EmulatorActivity extends Activity {
         moveBottomBtn.setText("🖥 Mover pantalla inferior (arrastrar · pellizcar · ⚙ terminar)");
         resetScreenBtn.setText("↩ Restablecer pantallas");
         moveBtn.setText("✋ Editar controles (mover a cualquier punto · pellizcar tamaño)");
-        resetCtrlBtn.setText("↩ Restablecer controles de este perfil/orientación");
+        resetCtrlBtn.setText("↩ Restablecer acomodo " + ("port".equals(orientKey()) ? "vertical" : "horizontal") + " (perfil " + ctrlProfile + ")");
         remapBtn.setText("🎮 Remapear mando físico…");
         textureBtn.setOnLongClickListener(v -> {
             if (textureFile().delete()) {
@@ -4711,6 +4839,7 @@ public class EmulatorActivity extends Activity {
             audioBtn.setText("Audio: " + (audioOn ? "Activado · " + audioRouteLabel() : "Silencio")
                     + " (volumen con botones del teléfono)");
             volumeBtn.setText("🔊 Volumen: " + Math.round(audioVolume * 100) + "%");
+            audioTestBtn.setText("🔊 Probar sonido y diagnóstico: " + audioDiag());
             jitBtn.setText(DeviceCompat.jitAvailable()
                     ? "JIT: " + onOff(jitOn) + " (aplica al reabrir)"
                     : "JIT: no disponible en " + DeviceCompat.primaryAbi()
@@ -4978,6 +5107,31 @@ public class EmulatorActivity extends Activity {
             if (audioOn) requestAudioFocus();
             toast(audioOn ? "Audio activado · " + audioRouteLabel()
                     : "Audio en silencio");
+            refresh.run();
+        });
+        audioTestBtn.setOnClickListener(v -> {
+            audioOn = true;
+            prefs.edit().putBoolean(gamePrefix + "audio", true).apply();
+            requestAudioFocus();
+            if (audio == null || audioBroken) createAudioTrack();
+            // Tono de prueba directo a la pista: separa "la salida no
+            // suena" de "el juego entrega silencio".
+            new Thread(() -> {
+                try {
+                    short[] tone = new short[outputRate / 2];
+                    for (int i = 0; i < tone.length / 2; i++) {
+                        short val = (short) (Math.sin(2 * Math.PI * 660
+                                * i / (double) outputRate) * 12000);
+                        tone[i * 2] = val; tone[i * 2 + 1] = val;
+                    }
+                    if (audio != null) {
+                        audio.play();
+                        audio.write(tone, 0, tone.length,
+                                AudioTrack.WRITE_BLOCKING);
+                    }
+                } catch (Exception ignored) {}
+            }, "audio-test").start();
+            toast("Tono de prueba: " + audioDiag());
             refresh.run();
         });
         volumeBtn.setOnClickListener(v -> {
@@ -5502,7 +5656,7 @@ public class EmulatorActivity extends Activity {
             int availW = Math.max(1, cw - safeLeft - safeRight);
             int reservedBottom = land ? safeBottom
                     : Math.max(dpx(150), safeBottom + dpx(8));
-            int topReserve = Math.max(land ? dpx(4) : dpx(52),
+            int topReserve = Math.max(land ? dpx(4) : dpx(88),
                     safeTop + dpx(4));
             int availH = Math.max(1, ch - reservedBottom - topReserve);
             float scale;
@@ -5539,7 +5693,7 @@ public class EmulatorActivity extends Activity {
             int availW = Math.max(1, cw - safeLeft - safeRight);
             int reservedBottom = land ? safeBottom
                     : Math.max(dpx(150), safeBottom + dpx(8));
-            int topReserve = Math.max(land ? dpx(4) : dpx(52),
+            int topReserve = Math.max(land ? dpx(4) : dpx(88),
                     safeTop + dpx(4));
             int availH = Math.max(1, ch - reservedBottom - topReserve);
             float scale = Math.min(availW / (float) w, availH / (float) h);
