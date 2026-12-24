@@ -1,5 +1,7 @@
 # Orange DS
 
+La **v2.26** pule la biblioteca sin tocar núcleo, audio ni resolución honesta 1x/HD Bordes: **🎲 Juego aleatorio (vista actual)** en la barra lateral → Juegos (respeta búsqueda, filtro y etiqueta que estés viendo; si hay más de uno no repite el último aleatorio), **↺ Limpiar búsqueda y filtros** de un toque conservando orden y vista, **tamaño total de la vista** en el conteo bajo el título y **tecla Buscar del teclado** que aplica la búsqueda y cierra el teclado para ver las portadas. Créditos zakponeck + vargvikernes05@gmail.com. Sin juegos ni BIOS.
+
 La **v2.25** corrige: **rewind en orden** (un solo hilo comprime estados; antes varios podían terminar desordenados y saltar mal), **mando desconectado** con botón/eje apretado ya no deja controles pegados y cierre de biblioteca visible entre hilos. Créditos zakponeck + vargvikernes05@gmail.com. Sin juegos ni BIOS.
 
 Emulador de Nintendo DS/DSi para el realme C75 de Brandon, estilo Orange GBA.

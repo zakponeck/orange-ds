@@ -380,6 +380,20 @@ public class MainActivity extends Activity {
             public void afterTextChanged(Editable s) {}
         });
         search.setContentDescription("Buscar juego o etiqueta en la biblioteca");
+        // v2.26: la tecla Buscar del teclado aplica y cierra el teclado,
+        // para ver las portadas sin tener que tocar fuera.
+        search.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+                refresh();
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager)
+                                getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+                return true;
+            }
+            return false;
+        });
         searchRow.addView(search, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         clearSearchButton = new Button(this);
@@ -549,8 +563,19 @@ public class MainActivity extends Activity {
         });
         updateSortLabel();
         updateViewLabel();
+        // v2.26: limpiar búsqueda+filtro+etiqueta de un toque, sin
+        // cambiar orden ni vista (eso sigue en Ajustes si se quiere todo).
+        quickAction(drawerBox, "↺  Limpiar búsqueda y filtros", v -> {
+            clearSearchAndFilters();
+        });
 
         drawerBox.addView(drawerSection("Juegos"));
+        // v2.26: aleatorio dentro de la vista actual (búsqueda/filtro/
+        // etiqueta que se estén viendo), no de toda la biblioteca.
+        quickAction(drawerBox, "🎲  Juego aleatorio (vista actual)", v -> {
+            setDrawerOpen(false, false);
+            playRandomVisible();
+        });
         quickAction(drawerBox, "➕  Agregar ROM", v -> {
             if (addButton != null) addButton.performClick();
         });
@@ -1315,11 +1340,14 @@ public class MainActivity extends Activity {
             });
         }
 
+        long visibleBytes = 0;
+        for (File f : games) visibleBytes += f.length();
         String countText = games.size() + " de " + files.length
                 + (files.length == 1 ? " juego" : " juegos")
                 + " · " + filterLabel()
                 + (query.isEmpty() ? "" : " · «" + query + "»")
-                + " · " + (viewMode == 0 ? "cuadrícula" : "lista");
+                + " · " + (viewMode == 0 ? "cuadrícula" : "lista")
+                + (games.isEmpty() ? "" : " · " + formatSize(visibleBytes));
         countLabel.setText(countText);
         int widthPx = getResources().getDisplayMetrics().widthPixels;
         int cols = viewMode == 1 ? 1
@@ -1572,6 +1600,47 @@ public class MainActivity extends Activity {
         card.setOnClickListener(v -> play(rom));
         card.setOnLongClickListener(v -> { gameMenu(rom); return true; });
         return card;
+    }
+
+    // v2.26: limpia búsqueda, filtro y etiqueta conservando orden/vista.
+    private void clearSearchAndFilters() {
+        if (pendingSearch != null) searchHandler.removeCallbacks(pendingSearch);
+        query = "";
+        if (searchEdit != null && searchEdit.getText().length() > 0)
+            searchEdit.setText("");
+        setLibraryFilter("all", "");
+        setDrawerOpen(false, true);
+        refresh();
+        scrollLibraryToTop();
+        toast("Búsqueda y filtros limpios: viendo todos");
+    }
+
+    // v2.26: elige al azar entre los juegos que coinciden con la
+    // búsqueda/filtro/etiqueta actuales. Si hay más de uno, evita
+    // repetir el último aleatorio para que no salga el mismo seguido.
+    private void playRandomVisible() {
+        File[] files = romsDir == null ? null
+                : romsDir.listFiles((d, n) -> isRomName(n));
+        List<File> games = new ArrayList<>();
+        if (files != null)
+            for (File f : files)
+                if (matchesQuery(f) && matchesFilter(f)) games.add(f);
+        if (games.isEmpty()) {
+            toast("No hay juegos en esta vista: limpia búsqueda/filtros o agrega una ROM");
+            return;
+        }
+        String last = prefs.getString("last_random_rom", "");
+        List<File> pool = games;
+        if (games.size() > 1) {
+            List<File> rest = new ArrayList<>();
+            for (File f : games) if (!f.getName().equals(last)) rest.add(f);
+            if (!rest.isEmpty()) pool = rest;
+        }
+        File rom = pool.get(java.util.concurrent.ThreadLocalRandom.current()
+                .nextInt(pool.size()));
+        prefs.edit().putString("last_random_rom", rom.getName()).apply();
+        toast("🎲 Aleatorio: " + baseNameOf(rom).replace('_', ' '));
+        play(rom);
     }
 
     private void play(File rom) { play(rom, false); }
