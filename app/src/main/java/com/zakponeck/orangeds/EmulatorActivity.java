@@ -280,6 +280,19 @@ public class EmulatorActivity extends Activity {
     private final ArrayDeque<RewindEntry> rewindBuf = new ArrayDeque<>();
     private long rewindBytes = 0;
     private volatile long lastRewindCaptureMs = 0;
+    private final java.util.concurrent.atomic.AtomicBoolean rewindCompressBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private android.hardware.input.InputManager inputManager;
+    private final android.hardware.input.InputManager.InputDeviceListener padListener =
+            new android.hardware.input.InputManager.InputDeviceListener() {
+                public void onInputDeviceAdded(int id) {}
+                public void onInputDeviceChanged(int id) {}
+                public void onInputDeviceRemoved(int id) {
+                    // Mando desconectado con botón/eje apretado: soltar todo
+                    // (antes heldPad/heldAxis quedaban pegados).
+                    clearInputs();
+                }
+            };
     private volatile boolean rewindUsable = true;
     private volatile boolean rewindSizeChecked = false;
     private volatile boolean dsiFallback = false;
@@ -2739,6 +2752,9 @@ public class EmulatorActivity extends Activity {
         long now = System.currentTimeMillis();
         long interval = Math.max(500, Math.round(2000 / speedFactor));
         if (now - lastRewindCaptureMs < interval) return;
+        // Un solo hilo comprimiendo: antes varios podían terminar fuera
+        // de orden y el rewind saltaba a un estado más nuevo/viejo mal.
+        if (rewindCompressBusy.get()) return;
         lastRewindCaptureMs = now;
         byte[] raw;
         synchronized (emuLock) {
@@ -2750,6 +2766,7 @@ public class EmulatorActivity extends Activity {
             raw = Native.serializeState();
         }
         if (raw == null || raw.length == 0) return;
+        if (!rewindCompressBusy.compareAndSet(false, true)) return;
         final long stamp = now;
         new Thread(() -> {
             try {
@@ -2778,7 +2795,8 @@ public class EmulatorActivity extends Activity {
                         rewindBytes -= old.compressed.length;
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            } finally { rewindCompressBusy.set(false); }
         }, "rewind-compress").start();
     }
 
@@ -4339,6 +4357,10 @@ public class EmulatorActivity extends Activity {
                     + "(no es Nintendo WFC)");
         if (micReal) startMic();
         startRaPoller();
+        inputManager = (android.hardware.input.InputManager)
+                getSystemService(INPUT_SERVICE);
+        if (inputManager != null)
+            inputManager.registerInputDeviceListener(padListener, null);
         emuThread = new Thread(this::emuLoop, "orange-ds-emu");
         emuThread.setPriority(Thread.MAX_PRIORITY - 1);
         emuThread.start();
@@ -6091,6 +6113,9 @@ public class EmulatorActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (inputManager != null) try {
+            inputManager.unregisterInputDeviceListener(padListener);
+        } catch (Exception ignored) {}
         running = false;
         paused = false;
         macroCancel = true;

@@ -176,7 +176,8 @@ public class MainActivity extends Activity {
     private Runnable pendingCoverRefresh;
     private Button addButton;
     private boolean importing = false;
-    private boolean destroyed = false;
+    // volatile: lo leen hilos de fondo (portadas/actualización).
+    private volatile boolean destroyed = false;
     private String lastRefreshSignature = null;
 
     @Override protected void onCreate(Bundle saved) {
