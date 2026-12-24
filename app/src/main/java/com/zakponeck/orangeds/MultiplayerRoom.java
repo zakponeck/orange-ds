@@ -29,7 +29,8 @@ import java.util.UUID;
 // manda unicast al anfitrión y el anfitrión actúa de relay gratis entre
 // invitados y LAN. No hay servidor central ni Nintendo WFC.
 public final class MultiplayerRoom {
-    public enum Role { OFF, HOST_LAN, GUEST_LAN, HOST_NET, GUEST_NET }
+    public enum Role { OFF, HOST_LAN, GUEST_LAN, HOST_NET, GUEST_NET,
+            SPECTATOR_LAN, SPECTATOR_NET }
 
     public interface Listener { void onStatus(); }
 
@@ -44,6 +45,7 @@ public final class MultiplayerRoom {
         long lastSeenMs;
         long rttMs = -1;
         boolean host;
+        boolean spectator;
     }
 
     private final String gameName;
@@ -153,7 +155,8 @@ public final class MultiplayerRoom {
         thread = new Thread(this::loop, "orange-ds-room");
         thread.setDaemon(true);
         thread.start();
-        if (newRole == Role.HOST_NET || newRole == Role.GUEST_NET)
+        if (newRole == Role.HOST_NET || newRole == Role.GUEST_NET
+                || newRole == Role.SPECTATOR_NET)
             new Thread(this::detectPublicIp, "orange-ds-stun").start();
         notifyStatus();
         return null;
@@ -182,7 +185,13 @@ public final class MultiplayerRoom {
     }
 
     private boolean isHost() { return role == Role.HOST_LAN || role == Role.HOST_NET; }
-    private boolean isLan() { return role == Role.HOST_LAN || role == Role.GUEST_LAN; }
+    private boolean isLan() {
+        return role == Role.HOST_LAN || role == Role.GUEST_LAN
+                || role == Role.SPECTATOR_LAN;
+    }
+    public boolean isSpectator() {
+        return role == Role.SPECTATOR_LAN || role == Role.SPECTATOR_NET;
+    }
 
     private void notifyStatus() {
         Listener l = listener;
@@ -241,7 +250,8 @@ public final class MultiplayerRoom {
             for (Player p : players.values()) {
                 if (b.length() > 0) b.append(';');
                 b.append(p.name).append('@').append(p.ip)
-                        .append(':').append(p.rttMs).append(p.host ? ":H" : "");
+                        .append(':').append(p.rttMs)
+                        .append(p.host ? ":H" : p.spectator ? ":S" : "");
             }
         }
         return b.toString();
@@ -284,7 +294,7 @@ public final class MultiplayerRoom {
             try {
                 if (!isHost() && now - lastHello >= 2000) {
                     lastHello = now;
-                    sendControl("HELLO", broadcastOrPeer(), "");
+                    sendControl("HELLO", broadcastOrPeer(), isSpectator() ? "spectator" : "");
                     if (wasConnected && lastHostSeenMs > 0
                             && now - lastHostSeenMs > 8000
                             && !"Reconectando…".equals(state)) {
@@ -391,6 +401,10 @@ public final class MultiplayerRoom {
             case "HELLO":
                 if (isHost()) {
                     upsert(id, name, from, false, now);
+                    synchronized (players) {
+                        Player p = players.get(id);
+                        if (p != null) p.spectator = "spectator".equals(extra);
+                    }
                     state = "Sala activa";
                     sendControl("WELCOME", from, playerListExtra());
                     notifyStatus();
@@ -402,7 +416,7 @@ public final class MultiplayerRoom {
                     lastHostSeenMs = now;
                     if (peerAddr == null) peerAddr = from;
                     state = "Sala encontrada, uniéndote…";
-                    sendControl("HELLO", from, "");
+                    sendControl("HELLO", from, isSpectator() ? "spectator" : "");
                     applyRemoteList(extra, now);
                     notifyStatus();
                 }
@@ -498,6 +512,7 @@ public final class MultiplayerRoom {
                     try { p.rttMs = Long.parseLong(b[1]); } catch (Exception ignored) {}
                 }
                 p.host = item.endsWith(":H");
+                p.spectator = item.endsWith(":S");
                 players.put(key, p);
             }
         }
@@ -623,7 +638,9 @@ public final class MultiplayerRoom {
     public String statusText() {
         if (!isActive()) return "Sin sala activa.";
         StringBuilder b = new StringBuilder();
-        b.append(isHost() ? "👑 Anfitrión" : "🎮 Invitado")
+        b.append(isHost() ? "👑 Anfitrión"
+                        : isSpectator() ? "👁 Espectador (solo estado)"
+                        : "🎮 Invitado")
                 .append(isLan() ? " · mismo Wi-Fi" : " · internet/VPN")
                 .append("\nSala: ").append(code)
                 .append("\nEstado: ").append(state);
@@ -636,11 +653,13 @@ public final class MultiplayerRoom {
             b.append("\nOtro jugador / anfitrión: ").append(peerHost);
         b.append("\nJugadores (").append(1 + playerCount()).append("):\n• ")
                 .append(playerName).append(" (tú")
-                .append(isHost() ? ", anfitrión" : "").append(")");
+                .append(isHost() ? ", anfitrión"
+                        : isSpectator() ? ", espectador" : "").append(")");
         synchronized (players) {
             for (Player p : players.values()) {
                 b.append("\n• ").append(p.name)
-                        .append(p.host ? " (anfitrión)" : "")
+                        .append(p.host ? " (anfitrión)"
+                                : p.spectator ? " (espectador)" : "")
                         .append(" · ").append(p.ip);
                 if (p.rttMs >= 0) b.append(" · ").append(p.rttMs).append(" ms");
                 long silent = (System.currentTimeMillis() - p.lastSeenMs) / 1000;

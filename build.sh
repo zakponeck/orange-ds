@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.24: pulido multitactil/audio-foco/ritmo/importacion atomica/permisos.
 # v2.23: autostate seguro (marcador/cuarentena/migracion) + sidebar CONTINUAR.
 # v2.22: audio recuperacion/diagnostico y controles verticales.
 # v2.21: pulido biblioteca/arranque/insets/48dp/dialogos; nucleo/audio/frameskip/resolucion 1x intactos.

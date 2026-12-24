@@ -1,15 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.zakponeck.orangeds"
-    android:versionCode="35"
-    android:versionName="2.23">
+    android:versionCode="36"
+    android:versionName="2.24">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <!-- Sala multijugador Orange DS: control UDP 47631 + NiFi UDP 7064.
          Mismo Wi-Fi por código o internet/VPN con relay del anfitrión.
          No es Nintendo WFC ni hay servidor central de Orange DS. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Solo si Brandon activa el micrófono real por soplido. -->

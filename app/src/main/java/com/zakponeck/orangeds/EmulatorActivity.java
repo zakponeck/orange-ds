@@ -121,7 +121,10 @@ public class EmulatorActivity extends Activity {
     private volatile boolean running = false;
     private volatile boolean paused = false;
     private Thread emuThread;
-    private AudioTrack audio;
+    private volatile AudioTrack audio;
+    private final Object audioLock = new Object();
+    private volatile boolean audioDucked = false;
+    private volatile long audioSamplesLastCheck = 0;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private volatile boolean audioFocusHeld = false;
@@ -237,6 +240,7 @@ public class EmulatorActivity extends Activity {
     private final java.util.Map<String, String> buttonCluster = new java.util.HashMap<>();
     private final java.util.Map<String, String> controlLabels = new java.util.HashMap<>();
     private FrameLayout rootView;
+    private ControlRoot controlRoot;
     private LinearLayout topBar;
     private LinearLayout controlsBar;
     private LinearLayout editorBar;
@@ -260,6 +264,8 @@ public class EmulatorActivity extends Activity {
     private final boolean[] heldAxis = new boolean[16];
     private final boolean[] heldMacro = new boolean[16];
     private final boolean[] effectiveBtn = new boolean[16];
+    // v2.24: dedos por botón táctil; soltar uno de dos no suelta el botón.
+    private final int[] touchCount = new int[16];
     private volatile boolean micNoise = false; // soplido real detectado
     private volatile boolean turboPhase = true;
     private volatile float analogRx = 0, analogRy = 0;
@@ -292,8 +298,9 @@ public class EmulatorActivity extends Activity {
 
     // Micrófono real
     private volatile boolean micThreadRun = false;
+    private volatile int micGeneration = 0;
     private Thread micThread;
-    private AudioRecord micRecord;
+    private volatile AudioRecord micRecord;
 
     // RetroAchievements local en juego (v2.11)
     private volatile boolean raEnabled;
@@ -362,6 +369,7 @@ public class EmulatorActivity extends Activity {
 
         ControlRoot root = new ControlRoot(this);
         rootView = root;
+        controlRoot = root;
         root.setBackgroundColor(theme.gameBg);
         root.setMotionEventSplittingEnabled(true);
         root.setClipChildren(false);
@@ -853,16 +861,26 @@ public class EmulatorActivity extends Activity {
             if (editMode) return handleEditTouch(key, cluster, b, e);
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                boolean wasHeld = heldTouch[id];
+                touchCount[id]++;
                 v.setPressed(true);
                 setHeld(heldTouch, id, true);
-                vibratePress();
-                if (macroRecording) macroRecordChange();
+                if (!wasHeld) {
+                    vibratePress();
+                    if (macroRecording) macroRecordChange();
+                }
             } else if (action == MotionEvent.ACTION_UP
                     || action == MotionEvent.ACTION_POINTER_UP
                     || action == MotionEvent.ACTION_CANCEL) {
-                v.setPressed(false);
-                setHeld(heldTouch, id, false);
-                if (macroRecording) macroRecordChange();
+                // v2.24: con dos dedos en el mismo botón, levantar uno
+                // no lo suelta hasta que se levanta el último.
+                touchCount[id] = Math.max(0, touchCount[id] - 1);
+                boolean stillHeld = touchCount[id] > 0;
+                v.setPressed(stillHeld);
+                if (!stillHeld && heldTouch[id]) {
+                    setHeld(heldTouch, id, false);
+                    if (macroRecording) macroRecordChange();
+                }
             }
             return true;
         });
@@ -1298,6 +1316,13 @@ public class EmulatorActivity extends Activity {
             setClipToPadding(false);
         }
 
+        void clearPointers() { pointerButtons.clear(); }
+
+        private boolean isGameButton(String key) {
+            return key != null && !"btn_menu".equals(key)
+                    && !"btn_macro".equals(key);
+        }
+
         private String hitButton(float x, float y) {
             java.util.List<String> keys =
                     new java.util.ArrayList<>(editableButtons.keySet());
@@ -1405,11 +1430,36 @@ public class EmulatorActivity extends Activity {
                 if (insideEditorBar(event.getX(actionIndex), event.getY(actionIndex)))
                     return super.dispatchTouchEvent(event);
                 String hit = hitButton(event.getX(actionIndex), event.getY(actionIndex));
-                if (hit == null) return super.dispatchTouchEvent(event);
+                if (hit == null) {
+                    // v2.24: un pointerId reutilizado tras un diálogo no
+                    // debe heredar el botón viejo y tragarse el stylus.
+                    pointerButtons.remove(actionPointer);
+                    return super.dispatchTouchEvent(event);
+                }
                 pointerButtons.put(actionPointer, hit);
             } else if (!pointerButtons.containsKey(actionPointer)
                     && action != MotionEvent.ACTION_MOVE) {
                 return super.dispatchTouchEvent(event);
+            }
+
+            // v2.24: deslizar el dedo de un botón de juego a otro (p. ej.
+            // cruceta o A -> B) transfiere la pulsación en vez de dejar
+            // el primero pegado y el segundo sin pulsar. Menú y macro no
+            // participan: son clics, no botones mantenidos.
+            if (action == MotionEvent.ACTION_MOVE && !editMode) {
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    int pointerId = event.getPointerId(i);
+                    String oldKey = pointerButtons.get(pointerId);
+                    if (!isGameButton(oldKey)) continue;
+                    String hit = hitButton(event.getX(i), event.getY(i));
+                    if (hit == null || hit.equals(oldKey)
+                            || !isGameButton(hit)) continue;
+                    java.util.List<Integer> one =
+                            java.util.Collections.singletonList(pointerId);
+                    deliver(event, oldKey, one, MotionEvent.ACTION_CANCEL);
+                    pointerButtons.put(pointerId, hit);
+                    deliver(event, hit, one, MotionEvent.ACTION_DOWN);
+                }
             }
 
             // Agrupar dedos: jugando, por botón; editando grupo, por grupo
@@ -1506,6 +1556,7 @@ public class EmulatorActivity extends Activity {
         for (int id = 0; id < 16; id++) {
             heldTouch[id] = heldPad[id] = heldAxis[id] = heldMacro[id] = false;
             effectiveBtn[id] = false;
+            touchCount[id] = 0;
             Native.setButton(id, false);
         }
         micNoise = false;
@@ -1513,9 +1564,18 @@ public class EmulatorActivity extends Activity {
         Native.setAnalogRight(0, 0);
         Native.setAnalogLeft(0, 0);
         for (Button b : controlButtons) b.setPressed(false);
+        for (Button b : editableButtons.values()) b.setPressed(false);
+        // v2.24: sin esto, levantar el dedo dentro de un diálogo dejaba
+        // el pointerId asignado al botón viejo y el siguiente toque en
+        // la pantalla táctil perdía MOVE/UP (stylus pegado).
+        if (controlRoot != null) controlRoot.clearPointers();
         Native.setTouch(false, 0, 0);
         padTouching = false;
-        if (gameView != null) gameView.touchPointer = -1;
+        if (gameView != null) {
+            gameView.touchPointer = -1;
+            gameView.fingerX = -1;
+            gameView.fingerY = -1;
+        }
     }
 
     private void vibratePress() {
@@ -2097,18 +2157,25 @@ public class EmulatorActivity extends Activity {
         if (micThreadRun || !micReal) return;
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) return;
+        // v2.24: generación por arranque. Pausar/reanudar rápido podía
+        // hacer que el hilo viejo, al morir, apagara el micrófono nuevo
+        // y liberara su AudioRecord.
+        final int generation = ++micGeneration;
         micThreadRun = true;
         micThread = new Thread(() -> {
+            AudioRecord record = null;
             try {
                 int rate = 44100;
                 int minBuf = AudioRecord.getMinBufferSize(rate,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                micRecord = new AudioRecord(MediaRecorder.AudioSource.MIC, rate,
+                record = new AudioRecord(MediaRecorder.AudioSource.MIC, rate,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                         Math.max(minBuf, 8192));
-                if (micRecord.getState() != AudioRecord.STATE_INITIALIZED)
+                if (generation != micGeneration) return;
+                micRecord = record;
+                if (record.getState() != AudioRecord.STATE_INITIALIZED)
                     throw new IllegalStateException("AudioRecord");
-                micRecord.startRecording();
+                record.startRecording();
                 short[] buf = new short[2048];
                 short[] gained = new short[2048];
                 boolean blowing = false;
@@ -2116,11 +2183,13 @@ public class EmulatorActivity extends Activity {
                 if (micVoice && !voice)
                     runOnUiThread(() -> toast("Este núcleo no trae puente "
                             + "de voz: micrófono en modo soplido"));
-                while (micThreadRun) {
-                    int n = micRecord.read(buf, 0, buf.length);
-                    if (n <= 0) continue;
+                while (micThreadRun && generation == micGeneration) {
+                    int n = record.read(buf, 0, buf.length);
+                    if (n <= 0) {
+                        if (!micThreadRun || generation != micGeneration) break;
+                        continue;
+                    }
                     if (voice) {
-                        // Ganancia x2 con recorte: el DS escucha bajito.
                         for (int i = 0; i < n; i++) {
                             int v = buf[i] * 2;
                             gained[i] = (short) Math.max(-32768,
@@ -2132,7 +2201,7 @@ public class EmulatorActivity extends Activity {
                     double sum = 0;
                     for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
                     double rms = Math.sqrt(sum / n);
-                    boolean now = blowing ? rms > 1200 : rms > 2500; // histéresis
+                    boolean now = blowing ? rms > 1200 : rms > 2500;
                     if (now != blowing) {
                         blowing = now;
                         micNoise = now;
@@ -2140,25 +2209,35 @@ public class EmulatorActivity extends Activity {
                     }
                 }
             } catch (Exception e) {
-                runOnUiThread(() -> toast("Micrófono no disponible: usa el botón 🎤"));
+                if (generation == micGeneration)
+                    runOnUiThread(() -> toast("Micrófono no disponible: usa el botón 🎤"));
             } finally {
-                micNoise = false;
-                applyButton(MIC);
-                if (micRecord != null) {
-                    try { micRecord.stop(); } catch (Exception ignored) {}
-                    micRecord.release();
-                    micRecord = null;
+                if (generation == micGeneration) {
+                    micNoise = false;
+                    applyButton(MIC);
+                    micThreadRun = false;
                 }
-                micThreadRun = false;
+                if (micRecord == record) micRecord = null;
+                if (record != null) {
+                    try { record.stop(); } catch (Exception ignored) {}
+                    try { record.release(); } catch (Exception ignored) {}
+                }
             }
         }, "mic-real");
         micThread.start();
     }
 
     private void stopMic() {
+        micGeneration++;
         micThreadRun = false;
         micNoise = false;
         applyButton(MIC);
+        // Desbloquear el read() para que el hilo muera ya y no al
+        // siguiente bloque de audio.
+        AudioRecord record = micRecord;
+        if (record != null) {
+            try { record.stop(); } catch (Exception ignored) {}
+        }
     }
 
     // ---- WiFi local (multicast lock para el multijugador local) ----
@@ -2267,8 +2346,19 @@ public class EmulatorActivity extends Activity {
                     if (ram != null && ram.length > 0) {
                         File bak = new File(saveFile.getAbsolutePath()
                                 + ".antes-dsi-estado.bak");
-                        try (FileOutputStream os = new FileOutputStream(bak)) {
-                            os.write(ram);
+                        File bakTmp = new File(bak.getAbsolutePath()
+                                + ".tmp-" + System.nanoTime());
+                        try {
+                            try (FileOutputStream os =
+                                         new FileOutputStream(bakTmp)) {
+                                os.write(ram);
+                                os.getFD().sync();
+                            }
+                            if (bakTmp.length() != ram.length
+                                    || !bakTmp.renameTo(bak))
+                                throw new Exception("respaldo .sav");
+                        } finally {
+                            if (bakTmp.exists()) bakTmp.delete();
                         }
                     }
                     File f = stateFile(".dsistate" + slot);
@@ -2280,15 +2370,21 @@ public class EmulatorActivity extends Activity {
                                     + "DSi completa ni subsistemas). Tu .sav "
                                     + "quedó respaldado y tu partida intacta";
                         } else {
-                            File tmp = new File(f.getAbsolutePath() + ".tmp");
-                            try (FileOutputStream os =
-                                         new FileOutputStream(tmp)) {
-                                os.write(wrapAutoState(data));
-                                os.getFD().sync();
-                            }
-                            if (!tmp.renameTo(f)) {
-                                tmp.delete();
-                                throw new Exception("no se pudo guardar");
+                            byte[] wrapped = wrapAutoState(data);
+                            File tmp = new File(f.getAbsolutePath()
+                                    + ".tmp-" + System.nanoTime());
+                            try {
+                                try (FileOutputStream os =
+                                             new FileOutputStream(tmp)) {
+                                    os.write(wrapped);
+                                    os.getFD().sync();
+                                }
+                                if (tmp.length() != wrapped.length
+                                        || !tmp.renameTo(f)
+                                        || f.length() != wrapped.length)
+                                    throw new Exception("no se pudo guardar");
+                            } finally {
+                                if (tmp.exists()) tmp.delete();
                             }
                             msg = "Estado DSi experimental " + slot
                                     + " guardado (" + formatSize(data.length)
@@ -2340,28 +2436,42 @@ public class EmulatorActivity extends Activity {
                 try { prev.join(); } catch (InterruptedException ignored) {}
             }
             String msg = null;
+            boolean saved = false;
             synchronized (emuLock) {
                 try {
                     if (!coreAlive) throw new Exception("núcleo descargado");
                     byte[] data = Native.serializeState();
                     if (data == null || data.length == 0) throw new Exception("sin datos");
+                    if (!validMelonState(data))
+                        throw new Exception("estado no válido del núcleo");
                     byte[] out = wrapAutoState(data);
-                    File tmp = new File(stateFile(suffix).getAbsolutePath() + ".tmp");
-                    try (FileOutputStream os = new FileOutputStream(tmp)) {
-                        os.write(out);
-                        os.getFD().sync();
+                    File dest = stateFile(suffix);
+                    File tmp = new File(dest.getAbsolutePath()
+                            + ".tmp-" + System.nanoTime());
+                    try {
+                        try (FileOutputStream os = new FileOutputStream(tmp)) {
+                            os.write(out);
+                            os.getFD().sync();
+                        }
+                        if (tmp.length() != out.length)
+                            throw new Exception("escritura incompleta");
+                        if (!tmp.renameTo(dest))
+                            throw new Exception("no se pudo guardar");
+                        if (dest.length() != out.length)
+                            throw new Exception("verificación falló");
+                    } finally {
+                        if (tmp.exists()) tmp.delete();
                     }
-                    if (!tmp.renameTo(stateFile(suffix))) {
-                        tmp.delete();
-                        throw new Exception("no se pudo guardar");
-                    }
+                    saved = true;
                     if (label != null)
                         msg = label + " guardado (" + formatSize(data.length) + ")";
                 } catch (Exception ex) {
                     if (label != null) msg = "No se pudo guardar el estado";
                 }
             }
-            if (label != null) saveStateThumbnail(suffix);
+            // v2.24: miniatura solo si el estado se guardó de verdad;
+            // antes un fallo dejaba miniatura nueva sobre estado viejo.
+            if (label != null && saved) saveStateThumbnail(suffix);
             if (msg != null) {
                 final String m = msg;
                 runOnUiThread(() -> toast(m));
@@ -2385,12 +2495,15 @@ public class EmulatorActivity extends Activity {
             Bitmap thumb = Bitmap.createScaledBitmap(copy, tw, th, true);
             copy.recycle();
             File out = stateFile(suffix + ".png");
-            File tmp = new File(out.getAbsolutePath() + ".tmp");
+            File tmp = new File(out.getAbsolutePath()
+                    + ".tmp-" + System.nanoTime());
+            boolean ok;
             try (FileOutputStream os = new FileOutputStream(tmp)) {
-                thumb.compress(Bitmap.CompressFormat.PNG, 90, os);
+                ok = thumb.compress(Bitmap.CompressFormat.PNG, 90, os);
+                os.getFD().sync();
             }
             thumb.recycle();
-            if (!tmp.renameTo(out)) tmp.delete();
+            if (!ok || tmp.length() <= 0 || !tmp.renameTo(out)) tmp.delete();
         } catch (Exception ignored) {}
     }
 
@@ -2787,6 +2900,10 @@ public class EmulatorActivity extends Activity {
     }
 
     private boolean saveToGallery(byte[] data, String name, String mime) {
+        return saveToGalleryUri(data, name, mime) != null;
+    }
+
+    private Uri saveToGalleryUri(byte[] data, String name, String mime) {
         try {
             ContentValues values = new ContentValues();
             values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
@@ -2807,19 +2924,28 @@ public class EmulatorActivity extends Activity {
                 collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             }
             Uri uri = getContentResolver().insert(collection, values);
-            if (uri == null) return false;
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                if (os == null) return false;
-                os.write(data);
+            if (uri == null) return null;
+            try {
+                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    if (os == null) throw new java.io.IOException("sin destino");
+                    os.write(data);
+                    os.flush();
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    if (getContentResolver().update(uri, done, null, null) <= 0)
+                        throw new java.io.IOException("no se publicó");
+                }
+                return uri;
+            } catch (Exception e) {
+                // v2.24: no dejar entradas pendientes/huérfanas en galería.
+                try { getContentResolver().delete(uri, null, null); }
+                catch (Exception ignored) {}
+                return null;
             }
-            if (Build.VERSION.SDK_INT >= 29) {
-                ContentValues done = new ContentValues();
-                done.put(MediaStore.Images.Media.IS_PENDING, 0);
-                getContentResolver().update(uri, done, null, null);
-            }
-            return true;
         } catch (Exception e) {
-            return false;
+            return null;
         }
     }
 
@@ -2830,23 +2956,50 @@ public class EmulatorActivity extends Activity {
         return "OrangeDS-" + base + "-" + stamp + ext;
     }
 
-    private void captureScreenshot() {
+    private void captureScreenshot() { captureScreenshot(false); }
+
+    /** Captura y, si se pide, abre compartir con la imagen ya guardada
+     *  en galería (permiso de lectura solo para esa imagen). */
+    private void captureScreenshot(boolean share) {
         new Thread(() -> {
+            Uri uri = null;
             String msg;
             try {
                 Bitmap copy = cropFrontBitmap();
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                if (!copy.compress(Bitmap.CompressFormat.PNG, 100, bos))
-                    throw new Exception("compress");
+                boolean compressed =
+                        copy.compress(Bitmap.CompressFormat.PNG, 100, bos);
                 copy.recycle();
-                boolean ok = saveToGallery(bos.toByteArray(), stampName(".png"), "image/png");
-                msg = ok ? "Captura guardada en Imágenes/Orange DS"
+                if (!compressed) throw new Exception("compress");
+                uri = saveToGalleryUri(bos.toByteArray(), stampName(".png"),
+                        "image/png");
+                msg = uri != null
+                        ? "Captura guardada en Imágenes/Orange DS"
                         : "No se pudo guardar la captura";
-            } catch (Exception e) {
+            } catch (Exception ex) {
                 msg = "No se pudo guardar la captura";
             }
+            final Uri shareUri = uri;
             final String m = msg;
-            runOnUiThread(() -> toast(m));
+            runOnUiThread(() -> {
+                if (share && shareUri != null) {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("image/png");
+                    send.putExtra(Intent.EXTRA_STREAM, shareUri);
+                    send.putExtra(Intent.EXTRA_TEXT,
+                            "Orange DS · " + romName);
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    try {
+                        startActivity(Intent.createChooser(send,
+                                "Compartir captura de Orange DS"));
+                        return;
+                    } catch (Exception ex) {
+                        toast(m + " (no se pudo abrir compartir)");
+                        return;
+                    }
+                }
+                toast(m);
+            });
         }, "screenshot").start();
     }
 
@@ -2949,14 +3102,19 @@ public class EmulatorActivity extends Activity {
             File tmp = new File(getCacheDir(), "orange-ds-" + System.currentTimeMillis() + ".mp4");
             try {
                 encodeMp4(frames, tmp);
+                if (tmp.length() <= 0 || tmp.length() > 64L * 1024 * 1024)
+                    throw new Exception("MP4 fuera de tamaño válido");
                 byte[] data = new byte[(int) tmp.length()];
                 try (FileInputStream in = new FileInputStream(tmp)) {
                     int off = 0;
                     while (off < data.length) {
                         int n = in.read(data, off, data.length - off);
-                        if (n <= 0) break;
+                        if (n < 0) break;
+                        if (n == 0) continue;
                         off += n;
                     }
+                    if (off != data.length)
+                        throw new Exception("lectura MP4 incompleta");
                 }
                 msg = saveVideoToGallery(data, stampName(".mp4"))
                         ? "MP4 guardado en Películas/Orange DS" : "No se pudo guardar el MP4";
@@ -2990,16 +3148,24 @@ public class EmulatorActivity extends Activity {
             }
             Uri uri = getContentResolver().insert(collection, values);
             if (uri == null) return false;
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                if (os == null) return false;
-                os.write(data);
+            try {
+                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    if (os == null) throw new java.io.IOException("sin destino");
+                    os.write(data);
+                    os.flush();
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Video.Media.IS_PENDING, 0);
+                    if (getContentResolver().update(uri, done, null, null) <= 0)
+                        throw new java.io.IOException("no se publicó");
+                }
+                return true;
+            } catch (Exception e) {
+                try { getContentResolver().delete(uri, null, null); }
+                catch (Exception ignored) {}
+                return false;
             }
-            if (Build.VERSION.SDK_INT >= 29) {
-                ContentValues done = new ContentValues();
-                done.put(MediaStore.Video.Media.IS_PENDING, 0);
-                getContentResolver().update(uri, done, null, null);
-            }
-            return true;
         } catch (Exception e) { return false; }
     }
     private void encodeMp4(List<Bitmap> frames, File out) throws Exception {
@@ -3288,7 +3454,21 @@ public class EmulatorActivity extends Activity {
             textureTried = true;
             try {
                 File f = textureFile();
-                if (f.exists()) textureBmp = BitmapFactory.decodeFile(f.getPath());
+                if (f.exists() && f.length() > 0
+                        && f.length() <= 16L * 1024 * 1024) {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(f.getPath(), bounds);
+                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                        int sample = 1;
+                        while (bounds.outWidth / (sample * 2) >= 1024
+                                || bounds.outHeight / (sample * 2) >= 1024)
+                            sample *= 2;
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = sample;
+                        textureBmp = BitmapFactory.decodeFile(f.getPath(), opts);
+                    }
+                }
             } catch (Throwable ignored) { textureBmp = null; }
         }
         return textureBmp;
@@ -3326,16 +3506,40 @@ public class EmulatorActivity extends Activity {
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         new Thread(() -> {
-            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
-                Bitmap bmp = BitmapFactory.decodeStream(in);
+            Bitmap bmp = null;
+            try {
+                // v2.24: decodificar acotado (una foto enorme no debe
+                // agotar memoria) y escribir atómico con verificación;
+                // antes se truncaba el archivo anterior y el éxito se
+                // anunciaba aunque compress() hubiera fallado.
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                try (java.io.InputStream in =
+                             getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("sin imagen");
+                    BitmapFactory.decodeStream(in, null, bounds);
+                }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
+                    throw new java.io.IOException("imagen no válida");
+                int maxPx = req == REQ_DSI_CAM ? 512 : 1024;
+                int sample = 1;
+                while (bounds.outWidth / (sample * 2) >= maxPx
+                        || bounds.outHeight / (sample * 2) >= maxPx)
+                    sample *= 2;
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                try (java.io.InputStream in =
+                             getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("sin imagen");
+                    bmp = BitmapFactory.decodeStream(in, null, opts);
+                }
                 if (bmp == null) throw new java.io.IOException("imagen no válida");
                 if (req == REQ_DSI_CAM) {
-                    // 256x192 RGB565 LE: lo lee el parche ORANGE_DS_DSI_CAM
-                    // del núcleo en RequestFrame (sin foto, patrón de siempre).
                     Bitmap scaled = Bitmap.createScaledBitmap(bmp, 256, 192, true);
                     byte[] raw = new byte[256 * 192 * 2];
                     int[] px = new int[256 * 192];
                     scaled.getPixels(px, 0, 256, 0, 0, 256, 192);
+                    if (scaled != bmp) scaled.recycle();
                     for (int i = 0; i < px.length; i++) {
                         int c = px[i];
                         int v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0)
@@ -3343,18 +3547,43 @@ public class EmulatorActivity extends Activity {
                         raw[i * 2] = (byte) v;
                         raw[i * 2 + 1] = (byte) (v >> 8);
                     }
-                    try (FileOutputStream out = new FileOutputStream(
-                            new File(getFilesDir(), "dsi_camera.rgb565"))) {
-                        out.write(raw);
+                    File dst = new File(getFilesDir(), "dsi_camera.rgb565");
+                    File tmp = new File(dst.getAbsolutePath()
+                            + ".tmp-" + System.nanoTime());
+                    try {
+                        try (FileOutputStream out = new FileOutputStream(tmp)) {
+                            out.write(raw);
+                            out.getFD().sync();
+                        }
+                        if (tmp.length() != raw.length || !tmp.renameTo(dst)
+                                || dst.length() != raw.length)
+                            throw new java.io.IOException("no se pudo guardar");
+                    } finally {
+                        if (tmp.exists()) tmp.delete();
                     }
                     runOnUiThread(() -> toast(
                             "Foto puesta para la cámara DSi (modo DSi)"));
                 } else if (req == REQ_TEXTURE) {
-                    try (FileOutputStream out = new FileOutputStream(textureFile())) {
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+                    File dst = textureFile();
+                    File tmp = new File(dst.getAbsolutePath()
+                            + ".tmp-" + System.nanoTime());
+                    try {
+                        boolean ok;
+                        try (FileOutputStream out = new FileOutputStream(tmp)) {
+                            ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+                            out.getFD().sync();
+                        }
+                        if (!ok || tmp.length() <= 0 || !tmp.renameTo(dst)
+                                || dst.length() <= 0)
+                            throw new java.io.IOException("no se pudo guardar");
+                    } finally {
+                        if (tmp.exists()) tmp.delete();
                     }
+                    Bitmap old = textureBmp;
                     textureBmp = bmp;
+                    bmp = null; // queda vivo como textura
                     textureTried = true;
+                    if (old != null && old != textureBmp) old.recycle();
                     runOnUiThread(() -> {
                         toast("Textura/marco puesto en este juego");
                         gameView.postInvalidate();
@@ -3363,6 +3592,8 @@ public class EmulatorActivity extends Activity {
             } catch (Throwable t) {
                 runOnUiThread(() -> toast("No se pudo usar la imagen: "
                         + t.getMessage()));
+            } finally {
+                if (bmp != null) bmp.recycle();
             }
         }).start();
     }
@@ -3488,7 +3719,15 @@ public class EmulatorActivity extends Activity {
                                 conn.getInputStream(), "UTF-8"))) {
                     char[] buf = new char[8192];
                     int n;
-                    while ((n = br.read(buf)) > 0) body.append(buf, 0, n);
+                    while ((n = br.read(buf)) >= 0) {
+                        if (n == 0) continue;
+                        if (body.length() + n > 4 * 1024 * 1024)
+                            throw new java.io.IOException(
+                                    "respuesta RA demasiado grande");
+                        body.append(buf, 0, n);
+                    }
+                } finally {
+                    conn.disconnect();
                 }
                 org.json.JSONObject root =
                         new org.json.JSONObject(body.toString());
@@ -3510,6 +3749,7 @@ public class EmulatorActivity extends Activity {
                         new HashMap<>();
                 for (RetroLocal.Achievement a : raList) old.put(a.id, a);
                 int unsupported = 0;
+                int officialCount = 0;
                 for (org.json.JSONObject o : items) {
                     String type = o.optString("Type", "official");
                     if (!type.isEmpty() && !"official".equals(type)) continue;
@@ -3529,10 +3769,14 @@ public class EmulatorActivity extends Activity {
                         a.unlockedAt = prev.unlockedAt;
                     }
                     fresh.add(a);
+                    officialCount++;
                 }
                 // Logros propios (id negativo) se conservan.
                 for (RetroLocal.Achievement a : raList)
                     if (a.id < 0) fresh.add(a);
+                if (officialCount == 0)
+                    throw new java.io.IOException(
+                            "sin logros oficiales para ese ID; se conserva tu lista");
                 raList = fresh;
                 saveRaList();
                 String title = root.optString("Title", "juego " + gameId);
@@ -3620,7 +3864,9 @@ public class EmulatorActivity extends Activity {
                 + "sin IP. Internet/VPN: el invitado pone la IP pública o VPN "
                 + "del anfitrión. ¿Te mandaron una invitación? Pégala completa "
                 + "en el campo de código y se rellena sola. Luego entren al "
-                + "multijugador dentro del juego.");
+                + "multijugador dentro del juego. Espectador: solo ve quién "
+                + "está en la sala y su ping; no ve la partida ni entra al "
+                + "juego (NiFi no trae video).");
         intro.setTextColor(theme.textMuted);
         intro.setTextSize(14);
         intro.setLineSpacing(0, 1.2f);
@@ -3665,6 +3911,12 @@ public class EmulatorActivity extends Activity {
         Button guestNet = settingsBtn(box, v -> startRoom(
                 MultiplayerRoom.Role.GUEST_NET, name, code, pass, peer, status));
         guestNet.setText("🌐 Unirme por IP internet/VPN");
+        Button spectatorLan = settingsBtn(box, v -> startRoom(
+                MultiplayerRoom.Role.SPECTATOR_LAN, name, code, pass, peer, status));
+        spectatorLan.setText("👁 Espectador en este Wi-Fi (solo estado de sala)");
+        Button spectatorNet = settingsBtn(box, v -> startRoom(
+                MultiplayerRoom.Role.SPECTATOR_NET, name, code, pass, peer, status));
+        spectatorNet.setText("👁 Espectador por IP (solo estado de sala)");
         Button leave = settingsBtn(box, v -> {
             stopRoom();
             status.setText(multiplayerRoom.statusText());
@@ -3723,7 +3975,9 @@ public class EmulatorActivity extends Activity {
             status.setText("⚠ Código inválido: usa ODS-XXXXXX.");
             return;
         }
-        if (role == MultiplayerRoom.Role.GUEST_NET && peerText.isEmpty()) {
+        if ((role == MultiplayerRoom.Role.GUEST_NET
+                || role == MultiplayerRoom.Role.SPECTATOR_NET)
+                && peerText.isEmpty()) {
             status.setText("⚠ Pon la IP pública o VPN del anfitrión.");
             return;
         }
@@ -3735,6 +3989,7 @@ public class EmulatorActivity extends Activity {
             String peerIp = "";
             if (!peerTextF.isEmpty()
                     && (role == MultiplayerRoom.Role.GUEST_NET
+                    || role == MultiplayerRoom.Role.SPECTATOR_NET
                     || role == MultiplayerRoom.Role.HOST_NET)) {
                 try {
                     peerIp = java.net.InetAddress.getByName(peerTextF).getHostAddress();
@@ -3752,21 +4007,35 @@ public class EmulatorActivity extends Activity {
                     status.setText("⚠ " + err);
                     return;
                 }
-                int nativeMode = role == MultiplayerRoom.Role.GUEST_LAN ? 1
-                        : role == MultiplayerRoom.Role.GUEST_NET ? 3 : 2;
-                Native.setMultiplayerRoom(
-                        MultiplayerRoom.roomHashHex(roomCode),
-                        MultiplayerRoom.passHashHex(roomCode, passwordF),
-                        nativeMode, resolvedPeer);
-                wifiLocal = true;
-                prefs.edit().putBoolean(gamePrefix + "wifi_local", true)
+                boolean spectator =
+                        role == MultiplayerRoom.Role.SPECTATOR_LAN
+                        || role == MultiplayerRoom.Role.SPECTATOR_NET;
+                if (spectator) {
+                    // Espectador honesto: canal de control sí, NiFi no.
+                    // No se toca el Wi-Fi local del juego ni se entra a
+                    // la partida; solo estado/jugadores/ping.
+                    Native.setMultiplayerRoom("", "", 0, "");
+                } else {
+                    int nativeMode = role == MultiplayerRoom.Role.GUEST_LAN ? 1
+                            : role == MultiplayerRoom.Role.GUEST_NET ? 3 : 2;
+                    Native.setMultiplayerRoom(
+                            MultiplayerRoom.roomHashHex(roomCode),
+                            MultiplayerRoom.passHashHex(roomCode, passwordF),
+                            nativeMode, resolvedPeer);
+                    wifiLocal = true;
+                }
+                prefs.edit().putBoolean(gamePrefix + "wifi_local", !spectator)
                         .putString("mp_code", roomCode)
                         .putString("mp_name", player.isEmpty() ? "Brandon" : player)
                         .putString("mp_peer", peerTextF)
                         .apply();
                 applyWifiLock();
                 status.setText(multiplayerRoom.statusText());
-                toast("Sala " + roomCode + ": ahora entra al multijugador dentro del juego");
+                toast(spectator
+                        ? "Espectador en sala " + roomCode
+                                + ": ves estado y jugadores, no la partida"
+                        : "Sala " + roomCode
+                                + ": ahora entra al multijugador dentro del juego");
             });
         }, "orange-ds-room-start").start();
     }
@@ -4092,24 +4361,32 @@ public class EmulatorActivity extends Activity {
                         AudioManager.AUDIOFOCUS_GAIN)
                         .setAudioAttributes(attrs)
                         .setOnAudioFocusChangeListener(change -> {
-                            if (change == AudioManager.AUDIOFOCUS_GAIN) {
-                                audioFocusHeld = true;
-                                audioFlushRequested = true;
-                                if (audio != null && audioOn && !paused) {
-                                    try { audio.setVolume(1f); audio.play(); }
-                                    catch (Exception ignored) {}
-                                }
-                            } else if (change
-                                    == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                                if (audio != null) {
-                                    try { audio.setVolume(0.3f); }
-                                    catch (Exception ignored) {}
-                                }
-                            } else {
-                                audioFocusHeld = false;
-                                if (audio != null) {
-                                    try { audio.pause(); audio.flush(); }
-                                    catch (Exception ignored) {}
+                            // v2.24: el foco manda. Antes flush/ensure
+                            // volvían a dar play() tras perder el foco
+                            // (llamada/otra app) y el juego sonaba encima.
+                            synchronized (audioLock) {
+                                if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                                    audioFocusHeld = true;
+                                    audioDucked = false;
+                                    audioFlushRequested = true;
+                                    if (audio != null && audioOn && !paused) {
+                                        try { audio.setVolume(1f); audio.play(); }
+                                        catch (Exception ignored) {}
+                                    }
+                                } else if (change
+                                        == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                                    audioDucked = true;
+                                    if (audio != null) {
+                                        try { audio.setVolume(0.3f); }
+                                        catch (Exception ignored) {}
+                                    }
+                                } else {
+                                    audioFocusHeld = false;
+                                    audioDucked = false;
+                                    if (audio != null) {
+                                        try { audio.pause(); audio.flush(); }
+                                        catch (Exception ignored) {}
+                                    }
                                 }
                             }
                         })
@@ -4122,6 +4399,7 @@ public class EmulatorActivity extends Activity {
 
     private void abandonAudioFocus() {
         audioFocusHeld = false;
+        audioDucked = false;
         if (audioManager != null && audioFocusRequest != null) {
             try { audioManager.abandonAudioFocusRequest(audioFocusRequest); }
             catch (Exception ignored) {}
@@ -4163,8 +4441,9 @@ public class EmulatorActivity extends Activity {
     }
 
     private String audioDiag() {
-        String state = audio == null ? "sin pista"
-                : audio.getPlayState() == AudioTrack.PLAYSTATE_PLAYING
+        AudioTrack track = audio;
+        String state = track == null ? "sin pista"
+                : track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING
                 ? "sonando" : "pausada";
         return audioConfigLabel + " · " + state + " · foco "
                 + (audioFocusHeld ? "sí" : "no") + " · " + audioRouteLabel()
@@ -4174,6 +4453,10 @@ public class EmulatorActivity extends Activity {
     }
 
     private boolean createAudioTrack() {
+        synchronized (audioLock) { return createAudioTrackLocked(); }
+    }
+
+    private boolean createAudioTrackLocked() {
         try {
             if (audio != null) {
                 try { audio.stop(); } catch (Exception ignored) {}
@@ -4218,8 +4501,19 @@ public class EmulatorActivity extends Activity {
                     .build();
             if (audio.getState() != AudioTrack.STATE_INITIALIZED)
                 throw new IllegalStateException("AudioTrack no inicializado");
-            audio.setVolume(1f);
-            audio.play();
+            audio.setVolume(audioDucked ? 0.3f : 1f);
+            // v2.24: crear la pista en pausa/sin foco no la deja sonando;
+            // al volver, onResume/foco/ensure la arrancan.
+            if (audioOn && !paused && audioFocusHeld) audio.play();
+            else if (!audioFocusHeld && !paused && audioOn) {
+                // Arranque: el foco se pidió justo antes; si Android lo
+                // concede con retraso, el listener da play. Si ya lo
+                // concedió, audioFocusHeld sería true.
+                try { audio.pause(); } catch (Exception ignored) {}
+            }
+            if (paused || !audioOn) {
+                try { audio.pause(); } catch (Exception ignored) {}
+            }
             audioFramesWritten = Integer.toUnsignedLong(
                     audio.getPlaybackHeadPosition());
             audioHeadLast = audioFramesWritten;
@@ -4229,7 +4523,8 @@ public class EmulatorActivity extends Activity {
             resamplePos = 0;
             smoothedRatio = -1;
             audioBroken = false;
-            return audio.getPlayState() == AudioTrack.PLAYSTATE_PLAYING;
+            audioSamplesLastCheck = audioSamplesIn;
+            return audio.getState() == AudioTrack.STATE_INITIALIZED;
         } catch (Exception e) {
             if (audio != null) {
                 try { audio.release(); } catch (Exception ignored) {}
@@ -4243,45 +4538,60 @@ public class EmulatorActivity extends Activity {
     // recrea/reanuda en vez de quedarse en silencio para siempre.
     private void ensureAudioPlaying() {
         if (!audioOn || paused) return;
-        if (!audioFocusHeld) requestAudioFocus();
-        if (audio == null || audioBroken
-                || audio.getState() != AudioTrack.STATE_INITIALIZED) {
-            if (!createAudioTrack()) {
-                audioConfigIdx++;
-                createAudioTrack();
-            }
-            return;
+        if (!audioFocusHeld && !audioDucked) {
+            requestAudioFocus();
+            // v2.24: sin foco no se fuerza play(): sería sonar encima de
+            // una llamada u otra app. El listener reanuda al recuperarlo.
+            if (!audioFocusHeld) return;
         }
-        if (audio.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-            try {
-                audio.flush();
-                audio.play();
-                audioFramesWritten = Integer.toUnsignedLong(
-                        audio.getPlaybackHeadPosition());
-            } catch (Exception e) {
-                audioConfigIdx++;
-                createAudioTrack();
-            }
-            return;
-        }
-        // Watchdog v2.22: hay muestras del núcleo pero la cabeza de
-        // reproducción no avanza = pista muda (ruta/foco/config).
-        // Se recrea con la siguiente configuración, sin tocar FPS.
-        long head = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
-        if (audioSamplesIn > 0 && head == audioHeadLast) {
-            if (++audioStuckChecks >= 2) {
-                audioStuckChecks = 0;
-                audioConfigIdx++;
-                if (createAudioTrack() && !audioRecoveredToast) {
-                    audioRecoveredToast = true;
-                    runOnUiThread(() -> toast("🔊 Audio recuperado: "
-                            + audioConfigLabel + " · " + audioRouteLabel()));
+        synchronized (audioLock) {
+            if (audio == null || audioBroken
+                    || audio.getState() != AudioTrack.STATE_INITIALIZED) {
+                if (!createAudioTrackLocked()) {
+                    audioConfigIdx++;
+                    createAudioTrackLocked();
                 }
+                return;
             }
-        } else {
-            audioStuckChecks = 0;
+            if (audio.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                try {
+                    audio.flush();
+                    audio.setVolume(audioDucked ? 0.3f : 1f);
+                    audio.play();
+                    audioFramesWritten = Integer.toUnsignedLong(
+                            audio.getPlaybackHeadPosition());
+                    audioHeadLast = audioFramesWritten;
+                    audioStuckChecks = 0;
+                    audioSamplesLastCheck = audioSamplesIn;
+                } catch (Exception e) {
+                    audioConfigIdx++;
+                    createAudioTrackLocked();
+                }
+                return;
+            }
+            // Watchdog v2.22, acotado en v2.24: solo si el núcleo entregó
+            // muestras nuevas desde la última revisión y estamos en una
+            // velocidad con audio. A 4x/8x o con el juego en silencio la
+            // cabeza se para legítimamente y recrear la pista en bucle
+            // solo rotaba configuraciones.
+            long head = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
+            boolean newSamples = audioSamplesIn > audioSamplesLastCheck;
+            audioSamplesLastCheck = audioSamplesIn;
+            if (speedFactor <= 2 && newSamples && head == audioHeadLast) {
+                if (++audioStuckChecks >= 2) {
+                    audioStuckChecks = 0;
+                    audioConfigIdx++;
+                    if (createAudioTrackLocked() && !audioRecoveredToast) {
+                        audioRecoveredToast = true;
+                        runOnUiThread(() -> toast("🔊 Audio recuperado: "
+                                + audioConfigLabel + " · " + audioRouteLabel()));
+                    }
+                }
+            } else {
+                audioStuckChecks = 0;
+            }
+            audioHeadLast = head;
         }
-        audioHeadLast = head;
     }
 
     private int maxAutoSkip() {
@@ -4322,6 +4632,11 @@ public class EmulatorActivity extends Activity {
                 fpsStart = next;
                 coreFrames = 0;
                 displayedFrames = 0;
+                // v2.24: no arrastrar fpsRatio/skip de antes de la pausa;
+                // al volver no debe saltar frames por una medición vieja.
+                fpsRatio = 1;
+                skipCountdown = 0;
+                currentSkip = 0;
                 lastPlaytimeTick = System.currentTimeMillis();
                 continue;
             }
@@ -4518,7 +4833,14 @@ public class EmulatorActivity extends Activity {
             next += Math.round(targetNs / speedFactor);
             long sleep = next - System.nanoTime();
             if (sleep > 0) {
-                java.util.concurrent.locks.LockSupport.parkNanos(sleep);
+                // v2.24: parkNanos puede despertar antes de tiempo; sin
+                // re-esperar hasta el deadline el núcleo corría por
+                // encima de 59,826 fps en ráfagas (ritmo/audio irregular).
+                while (running && !paused) {
+                    long remain = next - System.nanoTime();
+                    if (remain <= 0) break;
+                    java.util.concurrent.locks.LockSupport.parkNanos(remain);
+                }
             } else if (sleep < -targetNs) {
                 next = System.nanoTime();
                 if (frameskipMode < 0 && skipCountdown == 0)
@@ -4528,19 +4850,28 @@ public class EmulatorActivity extends Activity {
     }
 
     private void flushAudioQueue() {
-        pendingFrames = 0;
-        pendingOutFrames = 0;
-        resamplePos = 0;
-        smoothedRatio = -1;
-        presenceLpL = 0;
-        presenceLpR = 0;
-        if (audio != null) {
-            try {
-                audio.pause();
-                audio.flush();
-                if (audioOn && !paused) audio.play();
-                audioFramesWritten = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
-            } catch (Exception ignored) {}
+        synchronized (audioLock) {
+            pendingFrames = 0;
+            pendingOutFrames = 0;
+            resamplePos = 0;
+            smoothedRatio = -1;
+            presenceLpL = 0;
+            presenceLpR = 0;
+            if (audio != null) {
+                try {
+                    audio.pause();
+                    audio.flush();
+                    // v2.24: sin foco no se reanuda (ver listener).
+                    if (audioOn && !paused && (audioFocusHeld || audioDucked)) {
+                        audio.setVolume(audioDucked ? 0.3f : 1f);
+                        audio.play();
+                    }
+                    audioFramesWritten = Integer.toUnsignedLong(audio.getPlaybackHeadPosition());
+                    audioHeadLast = audioFramesWritten;
+                    audioStuckChecks = 0;
+                    audioSamplesLastCheck = audioSamplesIn;
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -4559,27 +4890,42 @@ public class EmulatorActivity extends Activity {
         }
         int hash = java.util.Arrays.hashCode(ram);
         if (saveRamHashKnown && hash == lastSaveRamHash) return;
-        lastSaveRamHash = hash;
-        saveRamHashKnown = true;
         savWriteBusy = true;
         new Thread(() -> {
-            try { writeSaveRamAtomic(ram); }
-            finally { savWriteBusy = false; }
+            try {
+                // v2.24: el hash solo se marca si la escritura se
+                // verificó; si falló, el siguiente chequeo reintenta.
+                if (writeSaveRamAtomic(ram)) {
+                    lastSaveRamHash = hash;
+                    saveRamHashKnown = true;
+                }
+            } finally { savWriteBusy = false; }
         }, "sav-autosave").start();
     }
 
-    private void writeSaveRamAtomic(byte[] ram) {
+    private boolean writeSaveRamAtomic(byte[] ram) {
+        File tmp = new File(saveFile.getAbsolutePath()
+                + ".tmp-" + System.nanoTime());
         try {
-            File tmp = new File(saveFile.getAbsolutePath() + ".tmp");
             try (FileOutputStream os = new FileOutputStream(tmp)) {
                 os.write(ram);
                 os.getFD().sync();
             }
-            if (!tmp.renameTo(saveFile)) tmp.delete();
-        } catch (Exception ignored) {}
+            return tmp.length() == ram.length && tmp.renameTo(saveFile)
+                    && saveFile.length() == ram.length;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
     }
 
     private void writeAudio(short[] in, int count, short[] out) {
+        synchronized (audioLock) { writeAudioLocked(in, count, out); }
+    }
+
+    private void writeAudioLocked(short[] in, int count, short[] out) {
+        if (audio == null) return;
         int inFrames = count / 2;
         if (inFrames <= 0) return;
         audioSamplesIn += inFrames;
@@ -4757,6 +5103,40 @@ public class EmulatorActivity extends Activity {
         }
     }
 
+    /** Perfil C75 en juego: aplica y guarda por juego sin tocar
+     *  controles/pantallas/trucos. Interno sigue 1x honesto. */
+    private void applyC75ProfileInGame() {
+        profile = 0;
+        frameskipMode = -1;
+        jitOn = DeviceCompat.jitAvailable();
+        jitBlock = 32;
+        threadedOn = true;
+        audioOn = true;
+        audioVolume = 1f;
+        presentationScale = 1;
+        thermalGuard = true;
+        rewindOn = false;
+        clearRewind();
+        prefs.edit()
+                .putInt(gamePrefix + "profile", profile)
+                .putInt(gamePrefix + "frameskip", frameskipMode)
+                .putBoolean(gamePrefix + "jit", jitOn)
+                .putInt(gamePrefix + "jit_block", jitBlock)
+                .putBoolean(gamePrefix + "threaded", threadedOn)
+                .putBoolean(gamePrefix + "audio", audioOn)
+                .putFloat(gamePrefix + "volume", audioVolume)
+                .putFloat(gamePrefix + "audio_volume", audioVolume)
+                .putInt(gamePrefix + "presentation_scale", presentationScale)
+                .putBoolean(gamePrefix + "thermal_guard", thermalGuard)
+                .putBoolean(gamePrefix + "rewind", rewindOn)
+                .apply();
+        applyLiveCoreOptions();
+        audioFlushRequested = true;
+        toast("Perfil C75 aplicado: Rendimiento, frameskip auto, JIT 32, "
+                + "hilos, audio 100%, presentación 1x, protección por calor "
+                + "(JIT/bloque aplican al reabrir el juego)");
+    }
+
     private void showSettings() {
         updateBattery();
         paused = true;
@@ -4778,6 +5158,7 @@ public class EmulatorActivity extends Activity {
         Button rewind2Btn = settingsBtn(box, v -> rewindSeconds(2));
         Button rewind10Btn = settingsBtn(box, v -> rewindSeconds(10));
         Button shotBtn = settingsBtn(box, v -> captureScreenshot());
+        Button shareShotBtn = settingsBtn(box, v -> captureScreenshot(true));
         Button gifBtn = settingsBtn(box, v -> startGif());
         Button mp4Btn = settingsBtn(box, v -> startMp4());
         Button notesBtn = settingsBtn(box, v -> notesDialog());
@@ -4826,6 +5207,7 @@ public class EmulatorActivity extends Activity {
 
         box.addView(sectionLabel("RENDIMIENTO Y AUDIO"));
         Button profileBtn = settingsBtn(box, null);
+        Button c75Btn = settingsBtn(box, v -> applyC75ProfileInGame());
         Button skipBtn = settingsBtn(box, null);
         Button audioBtn = settingsBtn(box, null);
         Button volumeBtn = settingsBtn(box, null);
@@ -4877,6 +5259,7 @@ public class EmulatorActivity extends Activity {
         rewind2Btn.setText("⏪ Rebobinar 2 s");
         rewind10Btn.setText("⏪⏪ Rebobinar 10 s");
         shotBtn.setText("📸 Captura PNG (Imágenes/Orange DS)");
+        shareShotBtn.setText("📤 Captura y compartir…");
         gifBtn.setText("🎞 Grabar GIF de 5 s");
         mp4Btn.setText("🎬 Grabar MP4 de 10 s (video, sin audio)");
         notesBtn.setText("📝 Notas y guía offline");
@@ -4962,6 +5345,7 @@ public class EmulatorActivity extends Activity {
                     + (micType == 1 ? "Ruido blanco" : "Soplido"));
             profileBtn.setText("Perfil: " + PROFILE_NAMES[profile]
                     + " (salto auto máx. " + maxAutoSkip() + ")");
+            c75Btn.setText("📱 Aplicar perfil recomendado C75");
             skipBtn.setText("Frameskip: " + (frameskipMode < 0
                     ? "Automático" : frameskipMode == 0 ? "Sin saltos"
                     : String.valueOf(frameskipMode)));
@@ -5243,6 +5627,7 @@ public class EmulatorActivity extends Activity {
             prefs.edit().putBoolean(gamePrefix + "audio", true).apply();
             requestAudioFocus();
             if (audio == null || audioBroken) createAudioTrack();
+            final AudioTrack testTrack = audio;
             // Tono de prueba directo a la pista: separa "la salida no
             // suena" de "el juego entrega silencio".
             new Thread(() -> {
@@ -5253,10 +5638,19 @@ public class EmulatorActivity extends Activity {
                                 * i / (double) outputRate) * 12000);
                         tone[i * 2] = val; tone[i * 2 + 1] = val;
                     }
-                    if (audio != null) {
-                        audio.play();
-                        audio.write(tone, 0, tone.length,
+                    if (testTrack != null
+                            && testTrack.getState() == AudioTrack.STATE_INITIALIZED) {
+                        synchronized (audioLock) {
+                            if (audio == testTrack) {
+                                testTrack.setVolume(audioDucked ? 0.3f : 1f);
+                                testTrack.play();
+                            }
+                        }
+                        int written = testTrack.write(tone, 0, tone.length,
                                 AudioTrack.WRITE_BLOCKING);
+                        if (written < tone.length) audioBroken = true;
+                    } else {
+                        audioBroken = true;
                     }
                 } catch (Exception ignored) {}
             }, "audio-test").start();
@@ -5412,6 +5806,8 @@ public class EmulatorActivity extends Activity {
         dialog.setOnDismissListener(d -> {
             settingsOpen = false;
             paused = editMode || screenEditMode;
+            if (!paused && audioOn) requestAudioFocus();
+            audioFlushRequested = true;
             clearInputs();
             updateKeepScreenOn();
             hideSystemBars();
@@ -5642,10 +6038,9 @@ public class EmulatorActivity extends Activity {
                 try { ram = Native.getSaveRam(); } catch (Exception ignored) {}
             }
         }
-        if (ram != null && ram.length > 0) {
+        if (ram != null && ram.length > 0 && writeSaveRamAtomic(ram)) {
             lastSaveRamHash = java.util.Arrays.hashCode(ram);
             saveRamHashKnown = true;
-            writeSaveRamAtomic(ram);
         }
     }
 
@@ -5653,9 +6048,13 @@ public class EmulatorActivity extends Activity {
         super.onPause();
         if (glView != null && glEnabled) glView.onPause();
         paused = true;
-        if (audio != null) {
-            try { audio.pause(); audio.flush(); } catch (Exception ignored) {}
+        synchronized (audioLock) {
+            if (audio != null) {
+                try { audio.pause(); audio.flush(); } catch (Exception ignored) {}
+            }
         }
+        // v2.24: en segundo plano no se retiene el foco de audio.
+        abandonAudioFocus();
         clearInputs();
         updateKeepScreenOn();
         persistPlaytime();
@@ -5679,7 +6078,7 @@ public class EmulatorActivity extends Activity {
             glView.requestRender();
         }
         paused = editMode || screenEditMode || settingsOpen;
-        requestAudioFocus();
+        if (!paused && audioOn) requestAudioFocus();
         audioFlushRequested = true;
         if (audio != null && audioOn && !paused) {
             try { audio.play(); } catch (Exception ignored) { audioBroken = true; }
@@ -5695,6 +6094,7 @@ public class EmulatorActivity extends Activity {
         running = false;
         paused = false;
         macroCancel = true;
+        clearInputs();
         stopMic();
         if (dsiLiveCamera != null) dsiLiveCamera.stop();
         raThreadRun = false;
@@ -5735,10 +6135,16 @@ public class EmulatorActivity extends Activity {
                 Native.unload();
             }
         }
-        if (audio != null && (emuThread == null || !emuThread.isAlive())) {
-            try { audio.stop(); } catch (Exception ignored) {}
-            audio.release();
-            audio = null;
+        synchronized (audioLock) {
+            if (audio != null && (emuThread == null || !emuThread.isAlive())) {
+                try { audio.stop(); } catch (Exception ignored) {}
+                try { audio.release(); } catch (Exception ignored) {}
+                audio = null;
+            } else if (audio != null) {
+                // El hilo de emulación no murió: pausar para que no siga
+                // sonando tras cerrar, sin liberar bajo sus pies.
+                try { audio.pause(); audio.flush(); } catch (Exception ignored) {}
+            }
         }
         abandonAudioFocus();
         super.onDestroy();

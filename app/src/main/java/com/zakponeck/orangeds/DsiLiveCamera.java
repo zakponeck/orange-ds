@@ -31,6 +31,9 @@ final class DsiLiveCamera {
     private CameraCaptureSession session;
     private ImageReader reader;
     private volatile boolean running;
+    // v2.24: generación por arranque; un callback tardío tras stop()
+    // ya no puede reabrir la cámara en segundo plano.
+    private volatile int generation;
     private long lastWriteMs;
 
     DsiLiveCamera(Context ctx) { this.ctx = ctx.getApplicationContext(); }
@@ -40,6 +43,7 @@ final class DsiLiveCamera {
     @SuppressLint("MissingPermission")
     synchronized boolean start() {
         if (running) return true;
+        final int gen = ++generation;
         try {
             CameraManager cm = (CameraManager)
                     ctx.getSystemService(Context.CAMERA_SERVICE);
@@ -64,41 +68,59 @@ final class DsiLiveCamera {
                 Image img = null;
                 try {
                     img = r.acquireLatestImage();
-                    if (img != null) writeFrame(img);
+                    if (img != null && running && gen == generation)
+                        writeFrame(img);
                 } catch (Throwable ignored) {
                 } finally { if (img != null) img.close(); }
             }, handler);
             running = true;
             cm.openCamera(chosen, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice cam) {
+                    if (!running || gen != generation) {
+                        try { cam.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
                     device = cam;
+                    ImageReader currentReader = reader;
+                    if (currentReader == null) {
+                        try { cam.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
                     try {
                         cam.createCaptureSession(
-                                Collections.singletonList(reader.getSurface()),
+                                Collections.singletonList(currentReader.getSurface()),
                                 new CameraCaptureSession.StateCallback() {
                                     @Override public void onConfigured(
                                             CameraCaptureSession s) {
+                                        if (!running || gen != generation) {
+                                            try { s.close(); } catch (Throwable ignored) {}
+                                            return;
+                                        }
                                         session = s;
                                         try {
                                             CaptureRequest.Builder b =
                                                     cam.createCaptureRequest(
                                                             CameraDevice
                                                                     .TEMPLATE_PREVIEW);
-                                            b.addTarget(reader.getSurface());
+                                            b.addTarget(currentReader.getSurface());
                                             s.setRepeatingRequest(b.build(),
                                                     null, handler);
                                         } catch (Throwable ignored) { }
                                     }
                                     @Override public void onConfigureFailed(
-                                            CameraCaptureSession s) { }
+                                            CameraCaptureSession s) {
+                                        if (gen == generation) stop();
+                                    }
                                 }, handler);
                     } catch (Throwable ignored) { }
                 }
                 @Override public void onDisconnected(CameraDevice cam) {
-                    cam.close();
+                    try { cam.close(); } catch (Throwable ignored) {}
+                    if (gen == generation) stop();
                 }
                 @Override public void onError(CameraDevice cam, int e) {
-                    cam.close();
+                    try { cam.close(); } catch (Throwable ignored) {}
+                    if (gen == generation) stop();
                 }
             }, handler);
             return true;
@@ -109,6 +131,7 @@ final class DsiLiveCamera {
     }
 
     synchronized void stop() {
+        generation++;
         running = false;
         try { if (session != null) session.close(); } catch (Throwable ignored) { }
         try { if (device != null) device.close(); } catch (Throwable ignored) { }
@@ -153,15 +176,17 @@ final class DsiLiveCamera {
             }
         }
         try {
-            File tmp = new File(ctx.getFilesDir(), "dsi_camera.tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(raw);
-            }
             File dst = new File(ctx.getFilesDir(), "dsi_camera.rgb565");
-            if (!tmp.renameTo(dst)) {
-                try (FileOutputStream out = new FileOutputStream(dst)) {
+            File tmp = new File(ctx.getFilesDir(),
+                    "dsi_camera.tmp-" + System.nanoTime());
+            try {
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
                     out.write(raw);
+                    out.getFD().sync();
                 }
+                if (tmp.length() == raw.length) tmp.renameTo(dst);
+            } finally {
+                if (tmp.exists()) tmp.delete();
             }
         } catch (Throwable ignored) { }
     }
