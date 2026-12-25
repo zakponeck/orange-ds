@@ -211,6 +211,10 @@ public class EmulatorActivity extends Activity {
     private volatile boolean micVoice;    // v2.11: voz PCM real (no solo soplido)
     private volatile boolean gamepadSwap;
     private volatile int presentationScale = 1;
+    // v2.30: resolución de presentación (PresentationMode): 0 Original,
+    // 1 480p, 2 720p, 3 1080p suave. Solo reescala el cuadro 1x ya
+    // dibujado; no es resolución interna.
+    private volatile int presentationMode = PresentationMode.DEFAULT;
     private volatile boolean thermalGuard = true;
     private volatile int tvMode = 0;
     private volatile int batteryTempTenths = -1;
@@ -443,6 +447,9 @@ public class EmulatorActivity extends Activity {
             @Override public int filter() { return filter; }
             @Override public int presentationScale() {
                 return presentationScale;
+            }
+            @Override public int presentationMode() {
+                return presentationMode;
             }
         }, theme.gameBg);
         glView.setVisibility(glEnabled ? View.VISIBLE : View.GONE);
@@ -683,6 +690,13 @@ public class EmulatorActivity extends Activity {
                 prefs.getString(gamePrefix + "ra_local_list", ""));
         gamepadSwap = prefs.getBoolean(gamePrefix + "gamepad_swap", false);
         presentationScale = clampInt(prefs.getInt(gamePrefix + "presentation_scale", 1), 1, 4);
+        // Por juego -1/ausente = general de la biblioteca.
+        int perGameMode = prefs.getInt(
+                gamePrefix + PresentationMode.PREF_KEY, -1);
+        presentationMode = PresentationMode.clamp(perGameMode >= 0
+                ? perGameMode
+                : prefs.getInt(PresentationMode.PREF_KEY,
+                        PresentationMode.DEFAULT));
         thermalGuard = prefs.getBoolean(gamePrefix + "thermal_guard", true);
         tvMode = clampInt(prefs.getInt(gamePrefix + "tv_mode", 0), 0, 2);
         cheatsPref = prefs.getString(gamePrefix + "cheats", "");
@@ -5865,6 +5879,7 @@ public class EmulatorActivity extends Activity {
         audioOn = true;
         audioVolume = 1f;
         presentationScale = 1;
+        presentationMode = 0;
         thermalGuard = true;
         rewindOn = false;
         clearRewind();
@@ -5878,6 +5893,7 @@ public class EmulatorActivity extends Activity {
                 .putFloat(gamePrefix + "volume", audioVolume)
                 .putFloat(gamePrefix + "audio_volume", audioVolume)
                 .putInt(gamePrefix + "presentation_scale", presentationScale)
+                .putInt(gamePrefix + PresentationMode.PREF_KEY, presentationMode)
                 .putBoolean(gamePrefix + "thermal_guard", thermalGuard)
                 .putBoolean(gamePrefix + "rewind", rewindOn)
                 .apply();
@@ -6070,8 +6086,9 @@ public class EmulatorActivity extends Activity {
             fpsBtn.setText("Contador FPS: " + (showFps ? "Visible" : "Oculto"));
             batteryBtn.setText("Batería en pantalla: " + onOff(batteryHud)
                     + (batteryPct >= 0 ? " (" + batteryPct + "%)" : ""));
-            presentationBtn.setText("Resolución de presentación: " + presentationScale + "x"
-                    + (presentationScale == 1 ? " nítido" : " suave") + " (no es interna)");
+            presentationBtn.setText("🖥 Resolución de presentación: "
+                    + PresentationMode.NAMES[presentationMode]
+                    + " (interno 1x, no HD)");
             internalResBtn.setText("Resolución interna 3D: 1x (256x192) · 2x/3x no disponible en Android");
             glBtn.setText("Presentación OpenGL ES 3.0 (GPU): " + onOff(glEnabled)
                     + " (escala/filtra en GPU; no sube resolución interna)");
@@ -6280,11 +6297,30 @@ public class EmulatorActivity extends Activity {
         });
         internalResBtn.setOnClickListener(v -> toast(
                 "Interno 3D 1x: melonDS pide OpenGL de escritorio; usa HD Bordes (GPU)"));
-        presentationBtn.setOnClickListener(v -> {
-            presentationScale = presentationScale >= 4 ? 1 : presentationScale + 1;
-            prefs.edit().putInt(gamePrefix + "presentation_scale", presentationScale).apply();
-            refresh.run(); gameView.postInvalidate();
-        });
+        presentationBtn.setOnClickListener(v ->
+                new AlertDialog.Builder(this)
+                        .setTitle("🖥 Resolución de presentación")
+                        .setMessage(PresentationMode.NOTE
+                                + " Se guarda para este juego y se aplica"
+                                + " al momento.")
+                        .setSingleChoiceItems(PresentationMode.LABELS,
+                                presentationMode, (d, which) -> {
+                                    presentationMode = which;
+                                    prefs.edit().putInt(
+                                            gamePrefix
+                                                    + PresentationMode.PREF_KEY,
+                                            which).apply();
+                                    refresh.run();
+                                    gameView.postInvalidate();
+                                    if (glView != null)
+                                        glView.requestRender();
+                                    toast("Presentación: "
+                                            + PresentationMode.NAMES[which]
+                                            + " (interno sigue 1x)");
+                                    d.dismiss();
+                                })
+                        .setNegativeButton("Cancelar", null)
+                        .show());
         tvBtn.setOnClickListener(v -> {
             tvMode = (tvMode + 1) % 3;
             prefs.edit().putInt(gamePrefix + "tv_mode", tvMode).apply();
@@ -6968,6 +7004,14 @@ public class EmulatorActivity extends Activity {
         private final Paint loupePaint = new Paint();
         private int vignetteW = -1, vignetteH = -1, vignetteX = -1, vignetteY = -1;
         private final Rect srcTop = new Rect(), srcBottom = new Rect();
+        // v2.30: cuadro intermedio de presentación 480p/720p/1080p
+        // suave, reutilizado (sin asignaciones por fotograma).
+        private final Paint presentPaint =
+                new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final RectF presentDst = new RectF();
+        private Bitmap presentBmp;
+        private Canvas presentCanvas;
+        private int presentW, presentH;
         // v2.12: reutilizados por frame (antes Rect/RectF/float[] nuevos
         // en cada onDraw, justo en el camino caliente).
         private final RectF hudRect = new RectF();
@@ -7116,13 +7160,38 @@ public class EmulatorActivity extends Activity {
             return true;
         }
 
+        /** v2.30: bitmap a mostrar en Canvas. En 480p/720p/1080p
+         *  reescala el cuadro 1x ya dibujado a un intermedio bilineal
+         *  reutilizado (320x480 / 480x720 / 720x1080 para 256x384);
+         *  en Original (o cuadro ya mayor) devuelve el nativo. No es
+         *  render interno HD. Llamar con bitmapLock tomado. */
+        private Bitmap presentedBitmap(Bitmap bmp, int w, int h) {
+            long ss = PresentationMode.scaledSize(w, h, presentationMode);
+            if (ss == 0) { presentW = w; presentH = h; return bmp; }
+            int sw = PresentationMode.widthOf(ss);
+            int sh = PresentationMode.heightOf(ss);
+            presentW = sw; presentH = sh;
+            if (presentBmp == null || presentBmp.getWidth() != sw
+                    || presentBmp.getHeight() != sh) {
+                presentBmp = Bitmap.createBitmap(
+                        sw, sh, Bitmap.Config.ARGB_8888);
+                presentBmp.setHasAlpha(false);
+                presentCanvas = new Canvas(presentBmp);
+            }
+            srcTop.set(0, 0, w, h);
+            presentDst.set(0, 0, sw, sh);
+            presentCanvas.drawBitmap(bmp, srcTop, presentDst, presentPaint);
+            return presentBmp;
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             int cw = getWidth(), ch = getHeight();
             boolean gl = glActive();
             if (!gl) canvas.drawColor(theme.gameBg);
             int w = frameW, h = frameH;
-            paint.setFilterBitmap(filter == 1 || filter == 4 || filter == 5 || filter == 6);
+            paint.setFilterBitmap(filter == 1 || filter == 4 || filter == 5
+                    || filter == 6 || presentationMode > 0);
             paint.setAntiAlias(false);
 
             if (screenMode == 0) {
@@ -7140,14 +7209,16 @@ public class EmulatorActivity extends Activity {
                 }
                 int topHalf = 1 - bottomHalfIndex();
                 if (!gl) synchronized (bitmapLock) {
-                    Bitmap bmp = bitmaps[frontBitmap];
+                    Bitmap bmp = presentedBitmap(
+                            bitmaps[frontBitmap], w, h);
                     int first = screenEditMode ? 1 - editScreen : 0;
                     for (int n = 0; n < 2; n++) {
                         int idx = n == 0 ? first : 1 - first;
                         Rect dst = idx == 0 ? top : bottom;
                         Rect src = idx == 0 ? srcTop : srcBottom;
                         int half = idx == 0 ? topHalf : 1 - topHalf;
-                        src.set(0, half * h / 2, w, half * h / 2 + h / 2);
+                        src.set(0, half * presentH / 2, presentW,
+                                half * presentH / 2 + presentH / 2);
                         canvas.drawBitmap(bmp, src, dst, paint);
                         drawFilterOverlay(canvas, dst);
                     }
@@ -7162,8 +7233,9 @@ public class EmulatorActivity extends Activity {
                 }
                 if (!gl) {
                     synchronized (bitmapLock) {
-                        Bitmap bmp = bitmaps[frontBitmap];
-                        srcTop.set(0, 0, w, h);
+                        Bitmap bmp = presentedBitmap(
+                                bitmaps[frontBitmap], w, h);
+                        srcTop.set(0, 0, presentW, presentH);
                         canvas.drawBitmap(bmp, srcTop, dst, paint);
                     }
                     drawFilterOverlay(canvas, dst);

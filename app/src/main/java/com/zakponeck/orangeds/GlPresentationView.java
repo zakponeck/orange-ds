@@ -40,7 +40,8 @@ final class GlPresentationView extends GLSurfaceView {
         /** Mitades fuente {topHalf,bottomHalf} o null = frame completo. */
         int[] sourceHalves();
         int filter();           // 0 píxel, 1 suave, 2 LCD, 3 CRT, 4 nitidez HD, 5 HD Suave+, 6 HD Bordes
-        int presentationScale();// 1..3
+        int presentationScale();// 1..4 (legado)
+        int presentationMode(); // v2.30: 0 Original, 1 480p, 2 720p, 3 1080p suave
     }
 
     private final RendererImpl renderer;
@@ -223,14 +224,20 @@ final class GlPresentationView extends GLSurfaceView {
                 int fw = wh[0], fh = wh[1];
                 if (pixels.length < fw * fh) return; // copyFramePixels ya acota
                 int filter = source.filter();
-                int filterKey = filter * 10 + source.presentationScale();
+                int filterKey = filter * 100
+                        + source.presentationScale() * 10
+                        + source.presentationMode();
                 GLES30.glUseProgram(program);
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture);
                 if (filterKey != lastFilter) {
-                    // Píxel/LCD/CRT nítidos; Suave y escalado 2x/3x lineal.
+                    // Píxel/LCD/CRT nítidos; Suave, escalado legado y
+                    // resolución de presentación 480p/720p/1080p lineal
+                    // (la GPU escala el frame 1x al rectángulo destino;
+                    // no es resolución interna).
                     boolean linear = filter == 1 || filter == 4
-                            || filter == 6 || source.presentationScale() > 1;
+                            || filter == 6 || source.presentationScale() > 1
+                            || source.presentationMode() > 0;
                     int mode = linear ? GLES30.GL_LINEAR : GLES30.GL_NEAREST;
                     GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D,
                             GLES30.GL_TEXTURE_MIN_FILTER, mode);

@@ -162,7 +162,8 @@ public class MainActivity extends Activity {
             "boot_direct", "fw_settings", "language", "mic_type", "random_mac",
             "wifi_local", "vibration", "turbo_a", "turbo_b", "stylus_zoom",
             "rewind", "smooth", "audio_volume", "volume", "presentation_scale",
-            "thermal_guard", "tv_mode", "gl_presentation"};
+            "presentation_mode", "thermal_guard", "tv_mode",
+            "gl_presentation"};
     // Portadas cacheadas: refrescar/buscar ya no redecodifica cada imagen
     // ni relee el banner de cada ROM en el hilo de la interfaz.
     private final android.util.LruCache<String, Bitmap> coverCache =
@@ -663,6 +664,40 @@ public class MainActivity extends Activity {
                     d.dismiss();
                     recreate();
                 })
+                .setNegativeButton("Cancelar", null)
+                .show());
+        // v2.30: resolución de presentación general (Original/480p/
+        // 720p/1080p suave). Honesto: interno 1x, solo reescala el
+        // cuadro ya dibujado; cada juego puede apartarse en sus
+        // ⚙ Ajustes o en el menú en partida.
+        Button resolutionButton = settingsButton(settingsPanel, "");
+        Runnable resolutionLabel = () -> resolutionButton.setText(
+                "🖥 Resolución de presentación: " + PresentationMode.NAMES[
+                        PresentationMode.clamp(prefs.getInt(
+                                PresentationMode.PREF_KEY,
+                                PresentationMode.DEFAULT))]
+                        + " (interno 1x, no HD)");
+        resolutionLabel.run();
+        resolutionButton.setContentDescription(
+                "Resolución de presentación general de Orange DS");
+        resolutionButton.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("🖥 Resolución de presentación")
+                .setMessage(PresentationMode.NOTE
+                        + " Se aplica a todos los juegos salvo que un juego "
+                        + "tenga la suya en ⚙ Ajustes del juego.")
+                .setSingleChoiceItems(PresentationMode.LABELS,
+                        PresentationMode.clamp(prefs.getInt(
+                                PresentationMode.PREF_KEY,
+                                PresentationMode.DEFAULT)),
+                        (d, which) -> {
+                            prefs.edit().putInt(PresentationMode.PREF_KEY,
+                                    which).apply();
+                            resolutionLabel.run();
+                            toast("Presentación: "
+                                    + PresentationMode.NAMES[which]
+                                    + " (interno sigue 1x)");
+                            d.dismiss();
+                        })
                 .setNegativeButton("Cancelar", null)
                 .show());
         Button autoLocal = settingsButton(settingsPanel, "");
@@ -1917,6 +1952,7 @@ public class MainActivity extends Activity {
                 .putFloat(p + "volume", 1f)
                 .putFloat(p + "audio_volume", 1f)
                 .putInt(p + "presentation_scale", 1)
+                .putInt(p + "presentation_mode", 0)
                 .putBoolean(p + "thermal_guard", true)
                 .putBoolean(p + "rewind", false)
                 .apply();
@@ -2584,6 +2620,22 @@ public class MainActivity extends Activity {
                 value -> prefs.edit().putBoolean(p + "smooth", value == 1)
                         .putBoolean(p + "gl_presentation", value >= 4)
                         .apply());
+        // v2.30: resolución de presentación por juego (-1 = general
+        // de la biblioteca). Interno 1x honesto, ver PresentationMode.
+        choiceSetting(box, p, "presentation_mode",
+                "🖥 Resolución de presentación",
+                new String[]{"General (biblioteca)",
+                        PresentationMode.LABELS[0], PresentationMode.LABELS[1],
+                        PresentationMode.LABELS[2], PresentationMode.LABELS[3]},
+                new int[]{-1, 0, 1, 2, 3}, -1, null);
+        TextView resNote = new TextView(this);
+        resNote.setText(PresentationMode.NOTE
+                + " General usa el selector de Ajustes de la biblioteca.");
+        resNote.setTextColor(theme.textMuted);
+        resNote.setTextSize(13);
+        resNote.setLineSpacing(0, 1.2f);
+        resNote.setPadding(dp(2), dp(4), dp(2), dp(4));
+        box.addView(resNote);
         boolSetting(box, p, "audio", "Audio", prefs.getBoolean("audio", true));
 
         sectionLabel(box, "Consola / DSi");
