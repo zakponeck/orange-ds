@@ -1,5 +1,7 @@
 # Orange DS
 
+La **v2.27** corrige el crecimiento a GBs al agregar/escanear juegos: **ZIP/RAR/7z y ROMs sueltas ya no se copian ni se descomprimen a los datos**; la biblioteca guarda referencias ligeras a tu archivo original (ZIP se indexa por su directorio central sin descomprimir), al jugar se materializa **un solo temporal en caché** con el juego elegido y se borra al salir, y **☰ → 🧹 Liberar espacio · ZIP sin duplicar** borra temporales y convierte copias internas antiguas en referencias solo si tamaño y CRC coinciden con el original, sin tocar originales, partidas ni estados. Estadísticas e información distinguen referencias sin duplicar de copias internas. Si borras o mueves el archivo original, ese juego ya no abre hasta volver a agregarlo, pero su partida se conserva. Créditos zakponeck + vargvikernes05@gmail.com. Sin juegos ni BIOS.
+
 La **v2.26** pule la biblioteca sin tocar núcleo, audio ni resolución honesta 1x/HD Bordes: **🎲 Juego aleatorio (vista actual)** en la barra lateral → Juegos (respeta búsqueda, filtro y etiqueta que estés viendo; si hay más de uno no repite el último aleatorio), **↺ Limpiar búsqueda y filtros** de un toque conservando orden y vista, **tamaño total de la vista** en el conteo bajo el título y **tecla Buscar del teclado** que aplica la búsqueda y cierra el teclado para ver las portadas. Créditos zakponeck + vargvikernes05@gmail.com. Sin juegos ni BIOS.
 
 La **v2.25** corrige: **rewind en orden** (un solo hilo comprime estados; antes varios podían terminar desordenados y saltar mal), **mando desconectado** con botón/eje apretado ya no deja controles pegados y cierre de biblioteca visible entre hilos. Créditos zakponeck + vargvikernes05@gmail.com. Sin juegos ni BIOS.
@@ -34,8 +36,7 @@ RetroAchievements (perfil/recientes por API oficial) y editor hex de
   búsqueda por nombre/etiqueta, filtros DS/DSi/favoritos/recientes/etiquetas,
   orden por recientes/nombre/tamaño/favoritos/tiempo jugado, vista
   cuadrícula/lista, menú ⋮ visible, tiempo jugado, estados `x/10`, presencia
-  de `.sav` e información del juego. Escanear una carpeta importa copias y
-  salta ROM sueltas ya presentes.
+  de `.sav` e información del juego. Escanear una carpeta guarda referencias sin duplicar (v2.27).
   Importa `.nds`, `.dsi` e `.ids`, sueltos o dentro de `.zip`, `.rar` y
   `.7z`; si un archivo trae varias ROMs, se agregan todas con límites y
   escritura atómica.

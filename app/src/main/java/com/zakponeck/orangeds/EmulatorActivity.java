@@ -141,6 +141,8 @@ public class EmulatorActivity extends Activity {
     private volatile int audioStuckChecks = 0;
     private volatile boolean audioRecoveredToast = false;
     private String romPath;
+    // v2.27: temporal en caché del juego referenciado (se borra al salir).
+    private File tempRomFile;
     private File saveFile;
     private SharedPreferences prefs;
     private UiTheme theme = UiTheme.of(0);
@@ -561,7 +563,7 @@ public class EmulatorActivity extends Activity {
         root.requestApplyInsets();
         hideSystemBars();
         root.post(this::applyControlLayout);
-        startEmu();
+        prepareRomThenStart();
         if (getIntent() != null
                 && getIntent().getBooleanExtra("open_multiplayer", false)) {
             root.postDelayed(() -> {
@@ -4229,6 +4231,38 @@ public class EmulatorActivity extends Activity {
         if (hasFocus) hideSystemBars();
     }
 
+    /**
+     * v2.27 ZIP sin duplicar: si el juego es una referencia a tu archivo
+     * original, se materializa UN temporal en caché en segundo plano
+     * (el núcleo carga por ruta) y se borra al salir. La copia interna
+     * antigua se usa tal cual.
+     */
+    private void prepareRomThenStart() {
+        File rom = new File(romPath);
+        if (!RomRef.isRef(rom)) { startEmu(); return; }
+        toast("Preparando juego desde tu archivo original, sin duplicar…");
+        new Thread(() -> {
+            try {
+                File prepared = RomLoader.materializeTemp(this, rom);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        RomLoader.releaseTemp(prepared);
+                        return;
+                    }
+                    tempRomFile = prepared;
+                    romPath = prepared.getAbsolutePath();
+                    startEmu();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    toast("No se pudo abrir el juego desde su archivo original: "
+                            + e.getMessage());
+                    finish();
+                });
+            }
+        }, "orange-ds-prepare-rom").start();
+    }
+
     private void startEmu() {
         try { Native.setMultiplayerRoom("", "", 0, ""); } catch (Exception ignored) {}
         String libDir = getApplicationInfo().nativeLibraryDir;
@@ -6172,6 +6206,8 @@ public class EmulatorActivity extends Activity {
             }
         }
         abandonAudioFocus();
+        RomLoader.releaseTemp(tempRomFile);
+        tempRomFile = null;
         super.onDestroy();
     }
 
