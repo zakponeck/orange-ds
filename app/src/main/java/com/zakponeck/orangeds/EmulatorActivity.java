@@ -253,6 +253,19 @@ public class EmulatorActivity extends Activity {
     private int ctrlScale = 1; // migración v<=2.7: 0 chico, 1 mediano, 2 grande
     private float ctrlAlpha = 1f;
     private int ctrlProfile = 1;
+    // v2.28: estilo/color/forma de controles y palanca analógica.
+    private int ctrlStyle = 0; // 0 Orange, 1 DS original, 2 GBA, 3 Neón, 4 Cristal
+    private int ctrlColor = 0; // 0 automático del estilo
+    private int ctrlShape = 0; // 0 automática, 1 redonda, 2 redondeada, 3 cuadrada, 4 píldora
+    private int analogMode = 0; // 0 apagada, 1 reemplaza cruceta, 2 extra
+    private FrameLayout analogView;
+    private View analogBase;
+    private TextView analogKnob;
+    private LinearLayout dpadClusterView;
+    private int analogPointer = -1;
+    private final java.util.List<Button> allControlButtons = new java.util.ArrayList<>();
+    private final java.util.Map<Button, String> controlButtonLabels =
+            new java.util.IdentityHashMap<>();
     private boolean editIndividual = false;
     private String selectedControl = "dpad";
 
@@ -265,6 +278,7 @@ public class EmulatorActivity extends Activity {
     private final boolean[] heldPad = new boolean[16];
     private final boolean[] heldAxis = new boolean[16];
     private final boolean[] heldMacro = new boolean[16];
+    private final boolean[] heldStick = new boolean[16];
     private final boolean[] effectiveBtn = new boolean[16];
     // v2.24: dedos por botón táctil; soltar uno de dos no suelta el botón.
     private final int[] touchCount = new int[16];
@@ -472,6 +486,21 @@ public class EmulatorActivity extends Activity {
             else runMacro();
         });
         top.addView(macroBtn);
+        Button captureBtn = plainBtn("📸", 44, 48);
+        captureBtn.setMinWidth(dp(40));
+        registerEditableButton("btn_capture", "Captura 📸", captureBtn, "capture");
+        registerCluster("capture", "Captura 📸", captureBtn);
+        captureBtn.setContentDescription("Captura PNG (mantener para compartir)");
+        captureBtn.setOnTouchListener((v, e) -> editMode
+                ? handleEditTouch("btn_capture", "capture", captureBtn, e) : false);
+        captureBtn.setOnClickListener(v -> {
+            if (!editMode && !screenEditMode) captureScreenshot();
+        });
+        captureBtn.setOnLongClickListener(v -> {
+            if (!editMode && !screenEditMode) captureScreenshot(true);
+            return true;
+        });
+        top.addView(captureBtn);
         Button menu = plainBtn("⚙", 48, 48);
         menu.setContentDescription("Abrir ajustes del juego");
         registerEditableButton("btn_menu", "Menú ⚙", menu, "menu");
@@ -504,6 +533,7 @@ public class EmulatorActivity extends Activity {
         controls.setClipToPadding(false);
 
         LinearLayout dpadView = dpad();
+        dpadClusterView = dpadView;
         registerCluster("dpad", "Cruceta", dpadView);
         controls.addView(dpadView);
         LinearLayout center = new LinearLayout(this);
@@ -527,6 +557,8 @@ public class EmulatorActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         clp.gravity = Gravity.BOTTOM;
         root.addView(controls, clp);
+        buildAnalogStick(root);
+        applyAnalogMode();
         buildEditorBar(root);
         disableClipping(root);
 
@@ -615,6 +647,10 @@ public class EmulatorActivity extends Activity {
         ctrlAlpha = prefs.getFloat("ctrl_alpha", 1f);
         if (!(ctrlAlpha >= 0.3f && ctrlAlpha <= 1f)) ctrlAlpha = 1f;
         ctrlProfile = clampInt(prefs.getInt("ctrl_profile", 1), 1, 3);
+        ctrlStyle = clampInt(prefs.getInt("ctrl_style", 0), 0, 4);
+        ctrlColor = clampInt(prefs.getInt("ctrl_color", 0), 0, 7);
+        ctrlShape = clampInt(prefs.getInt("ctrl_shape", 0), 0, 4);
+        analogMode = clampInt(prefs.getInt("analog_mode", 0), 0, 2);
         editIndividual = prefs.getBoolean("ctrl_edit_individual", false);
         // Núcleo: explícito por juego o defecto del perfil.
         // v2.7: JIT solo en arm64-v8a/x86_64; en 32 bits intérprete.
@@ -815,19 +851,414 @@ public class EmulatorActivity extends Activity {
         return v;
     }
 
-    private StateListDrawable buttonBg() {
-        GradientDrawable normal = new GradientDrawable();
-        normal.setColor(theme.controlBgArgb(150));
-        normal.setCornerRadius(dp(12));
-        normal.setStroke(dp(1), theme.accentArgb(200));
-        GradientDrawable pressed = new GradientDrawable();
-        pressed.setColor(theme.accentArgb(220));
-        pressed.setCornerRadius(dp(12));
-        pressed.setStroke(dp(1), Color.WHITE);
+    private static final String[] CTRL_STYLE_NAMES = {
+            "Orange", "DS original", "GBA", "Neón", "Cristal"};
+    private static final String[] CTRL_COLOR_NAMES = {
+            "Automático del estilo", "Naranja", "Azul", "Morado",
+            "Verde", "Rosa", "Gris plata", "Negro"};
+    private static final String[] CTRL_SHAPE_NAMES = {
+            "Automática", "Redonda", "Cuadrada redondeada",
+            "Cuadrada", "Píldora"};
+    private static final String[] ANALOG_MODE_NAMES = {
+            "Apagada", "Reemplaza la cruceta", "Extra junto a la cruceta"};
+
+    private int ctrlColorValue() {
+        switch (ctrlColor) {
+            case 1: return Color.rgb(245, 124, 0);
+            case 2: return Color.rgb(33, 150, 243);
+            case 3: return Color.rgb(124, 77, 255);
+            case 4: return Color.rgb(0, 172, 120);
+            case 5: return Color.rgb(236, 64, 122);
+            case 6: return Color.rgb(176, 190, 197);
+            case 7: return Color.rgb(38, 38, 42);
+            default: return 0;
+        }
+    }
+
+    private int withAlpha(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color),
+                Color.blue(color));
+    }
+
+    private int darken(int color, float factor) {
+        return Color.rgb(Math.round(Color.red(color) * factor),
+                Math.round(Color.green(color) * factor),
+                Math.round(Color.blue(color) * factor));
+    }
+
+    private int lighten(int color, float amount) {
+        return Color.rgb(
+                Math.round(Color.red(color) + (255 - Color.red(color)) * amount),
+                Math.round(Color.green(color) + (255 - Color.green(color)) * amount),
+                Math.round(Color.blue(color) + (255 - Color.blue(color)) * amount));
+    }
+
+    private boolean isDpadLabel(String label) {
+        return "▲".equals(label) || "▼".equals(label)
+                || "◀".equals(label) || "▶".equals(label);
+    }
+
+    private boolean isFaceLabel(String label) {
+        return "A".equals(label) || "B".equals(label)
+                || "X".equals(label) || "Y".equals(label);
+    }
+
+    private boolean isPillLabel(String label) {
+        return "SELECT".equals(label) || "START".equals(label)
+                || "L".equals(label) || "R".equals(label);
+    }
+
+    private int controlTextColor(String label) {
+        if (ctrlColor == 6) return Color.rgb(38, 49, 61);
+        if (ctrlColor != 0) return Color.WHITE;
+        if (ctrlStyle == 1 && !isDpadLabel(label))
+            return Color.rgb(38, 49, 61);
+        return Color.WHITE;
+    }
+
+    private StateListDrawable buttonBg() { return buttonBg(""); }
+
+    private StateListDrawable buttonBg(String label) {
+        int override = ctrlColorValue();
+        int topColor, bottomColor, stroke, pressedColor;
+        int alpha = 190;
+        if (override != 0) {
+            topColor = lighten(override, 0.18f);
+            bottomColor = darken(override, 0.72f);
+            stroke = lighten(override, 0.35f);
+            pressedColor = lighten(override, 0.3f);
+            if (isDpadLabel(label)) {
+                topColor = darken(override, 0.55f);
+                bottomColor = darken(override, 0.35f);
+            }
+        } else if (ctrlStyle == 1) { // DS original: plata y gris oscuro
+            if (isDpadLabel(label)) {
+                topColor = Color.rgb(92, 102, 112);
+                bottomColor = Color.rgb(47, 56, 66);
+                stroke = Color.rgb(30, 37, 44);
+                pressedColor = Color.rgb(120, 134, 148);
+            } else if (isFaceLabel(label)) {
+                topColor = Color.rgb(244, 246, 248);
+                bottomColor = Color.rgb(174, 183, 193);
+                stroke = Color.rgb(124, 135, 148);
+                pressedColor = Color.rgb(143, 163, 184);
+            } else {
+                topColor = Color.rgb(232, 235, 239);
+                bottomColor = Color.rgb(185, 192, 201);
+                stroke = Color.rgb(124, 135, 148);
+                pressedColor = Color.rgb(159, 175, 190);
+            }
+            alpha = 235;
+        } else if (ctrlStyle == 2) { // GBA: índigo/morado
+            if (isDpadLabel(label)) {
+                topColor = Color.rgb(72, 79, 92);
+                bottomColor = Color.rgb(40, 45, 56);
+                stroke = Color.rgb(24, 27, 34);
+                pressedColor = Color.rgb(104, 112, 128);
+            } else if (isFaceLabel(label)) {
+                topColor = Color.rgb(190, 92, 166);
+                bottomColor = Color.rgb(122, 48, 116);
+                stroke = Color.rgb(224, 164, 214);
+                pressedColor = Color.rgb(224, 122, 198);
+            } else if ("SELECT".equals(label) || "START".equals(label)) {
+                topColor = Color.rgb(126, 134, 148);
+                bottomColor = Color.rgb(84, 91, 104);
+                stroke = Color.rgb(190, 198, 210);
+                pressedColor = Color.rgb(160, 168, 182);
+            } else {
+                topColor = Color.rgb(101, 84, 196);
+                bottomColor = Color.rgb(58, 46, 128);
+                stroke = Color.rgb(164, 150, 235);
+                pressedColor = Color.rgb(132, 112, 224);
+            }
+            alpha = 232;
+        } else if (ctrlStyle == 3) { // Neón
+            int neon = isFaceLabel(label) ? Color.rgb(255, 45, 149)
+                    : isDpadLabel(label) ? Color.rgb(0, 229, 255)
+                    : Color.rgb(140, 90, 255);
+            topColor = darken(neon, 0.35f);
+            bottomColor = Color.rgb(8, 10, 18);
+            stroke = neon;
+            pressedColor = neon;
+            alpha = 205;
+        } else if (ctrlStyle == 4) { // Cristal
+            topColor = Color.WHITE;
+            bottomColor = Color.rgb(190, 205, 220);
+            stroke = Color.WHITE;
+            pressedColor = Color.WHITE;
+            alpha = 72;
+        } else { // Orange (tema)
+            topColor = theme.controlBgArgb(255);
+            bottomColor = theme.controlBgArgb(255);
+            stroke = theme.accent;
+            pressedColor = theme.accent;
+            alpha = 150;
+        }
+
+        int shape = ctrlShape;
+        boolean oval = false;
+        float radius = dp(12);
+        if (shape == 1) {
+            oval = !isPillLabel(label) && label.length() <= 2;
+            radius = dp(999);
+        } else if (shape == 2) {
+            radius = dp(12);
+        } else if (shape == 3) {
+            radius = dp(4);
+        } else if (shape == 4) {
+            radius = dp(999);
+        } else { // automática según estilo y botón
+            if (isFaceLabel(label) && ctrlStyle != 0 && ctrlStyle != 4)
+                oval = true;
+            else if (isPillLabel(label) && ctrlStyle != 0)
+                radius = dp(999);
+            else if (isDpadLabel(label) && (ctrlStyle == 1 || ctrlStyle == 2))
+                radius = dp(6);
+            else
+                radius = dp(12);
+        }
+
+        GradientDrawable normal = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{withAlpha(topColor, alpha),
+                        withAlpha(bottomColor, alpha)});
+        normal.setShape(oval ? GradientDrawable.OVAL
+                : GradientDrawable.RECTANGLE);
+        if (!oval) normal.setCornerRadius(radius);
+        normal.setStroke(dp(ctrlStyle == 3 ? 2 : 1), withAlpha(stroke, 220));
+        GradientDrawable pressed = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{withAlpha(lighten(pressedColor, 0.15f), 235),
+                        withAlpha(darken(pressedColor, 0.8f), 235)});
+        pressed.setShape(oval ? GradientDrawable.OVAL
+                : GradientDrawable.RECTANGLE);
+        if (!oval) pressed.setCornerRadius(radius);
+        pressed.setStroke(dp(2), Color.WHITE);
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[]{android.R.attr.state_pressed}, pressed);
         states.addState(new int[]{}, normal);
         return states;
+    }
+
+    private void restyleControls() {
+        for (Button b : allControlButtons) {
+            String label = controlButtonLabels.get(b);
+            if (label == null) label = String.valueOf(b.getText());
+            b.setBackground(buttonBg(label));
+            b.setTextColor(controlTextColor(label));
+            b.setTypeface(isFaceLabel(label) || isDpadLabel(label)
+                    ? android.graphics.Typeface.DEFAULT_BOLD
+                    : android.graphics.Typeface.DEFAULT);
+        }
+        styleAnalogStick();
+    }
+
+    private GradientDrawable analogDrawable(boolean knob) {
+        int override = ctrlColorValue();
+        int main = override != 0 ? override
+                : ctrlStyle == 1 ? Color.rgb(185, 192, 201)
+                : ctrlStyle == 2 ? Color.rgb(101, 84, 196)
+                : ctrlStyle == 3 ? Color.rgb(0, 229, 255)
+                : ctrlStyle == 4 ? Color.WHITE : theme.accent;
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                knob ? new int[]{withAlpha(lighten(main, 0.35f), 240),
+                        withAlpha(darken(main, 0.65f), 240)}
+                     : new int[]{withAlpha(darken(main, 0.45f), 150),
+                        withAlpha(darken(main, 0.25f), 175)});
+        d.setShape(GradientDrawable.OVAL);
+        d.setStroke(dp(knob ? 2 : 2),
+                withAlpha(knob ? Color.WHITE : main, knob ? 230 : 210));
+        return d;
+    }
+
+    private void styleAnalogStick() {
+        if (analogBase != null) analogBase.setBackground(analogDrawable(false));
+        if (analogKnob != null) {
+            analogKnob.setBackground(analogDrawable(true));
+            analogKnob.setTextColor(ctrlColor == 6 || ctrlStyle == 1
+                    ? Color.rgb(38, 49, 61) : Color.WHITE);
+        }
+    }
+
+    private void buildAnalogStick(FrameLayout root) {
+        analogView = new FrameLayout(this);
+        analogView.setContentDescription(
+                "Palanca analógica: mueve la cruceta en 8 direcciones");
+        analogBase = new View(this);
+        FrameLayout.LayoutParams baseLp = new FrameLayout.LayoutParams(
+                dp(132), dp(132));
+        baseLp.gravity = Gravity.CENTER;
+        analogView.addView(analogBase, baseLp);
+        String[] arrows = {"▲", "▼", "◀", "▶"};
+        int[] gravities = {Gravity.TOP | Gravity.CENTER_HORIZONTAL,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
+                Gravity.START | Gravity.CENTER_VERTICAL,
+                Gravity.END | Gravity.CENTER_VERTICAL};
+        for (int i = 0; i < arrows.length; i++) {
+            TextView arrow = new TextView(this);
+            arrow.setText(arrows[i]);
+            arrow.setTextColor(Color.WHITE);
+            arrow.setTextSize(13);
+            arrow.setGravity(Gravity.CENTER);
+            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(
+                    dp(28), dp(28));
+            alp.gravity = gravities[i];
+            analogView.addView(arrow, alp);
+        }
+        analogKnob = new TextView(this);
+        analogKnob.setText("●");
+        analogKnob.setTextSize(20);
+        analogKnob.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams knobLp = new FrameLayout.LayoutParams(
+                dp(58), dp(58));
+        knobLp.gravity = Gravity.CENTER;
+        analogView.addView(analogKnob, knobLp);
+        analogView.setOnTouchListener(this::handleAnalogTouch);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                dp(140), dp(140));
+        lp.gravity = Gravity.BOTTOM | Gravity.START;
+        lp.leftMargin = dp(8);
+        lp.bottomMargin = dp(10);
+        root.addView(analogView, lp);
+        registerCluster("analog", "Palanca analógica", analogView);
+        styleAnalogStick();
+    }
+
+    private void applyAnalogMode() {
+        if (analogView != null) {
+            analogView.setVisibility(analogMode == 0
+                    ? View.GONE : View.VISIBLE);
+            FrameLayout.LayoutParams lp =
+                    (FrameLayout.LayoutParams) analogView.getLayoutParams();
+            lp.bottomMargin = dp(analogMode == 2 ? 172 : 10);
+            lp.leftMargin = dp(analogMode == 2 ? 14 : 8);
+            analogView.setLayoutParams(lp);
+            analogView.bringToFront();
+            if (editorScroll != null && editMode) editorScroll.bringToFront();
+        }
+        if (dpadClusterView != null)
+            dpadClusterView.setVisibility(analogMode == 1
+                    ? View.INVISIBLE : View.VISIBLE);
+        if (analogMode == 0) resetAnalogStick();
+    }
+
+    private void setStickDirection(int id, boolean pressed) {
+        if (heldStick[id] == pressed) return;
+        heldStick[id] = pressed;
+        applyButton(id);
+        if (macroRecording) macroRecordChange();
+    }
+
+    private void resetAnalogStick() {
+        analogPointer = -1;
+        if (analogKnob != null) {
+            analogKnob.setTranslationX(0);
+            analogKnob.setTranslationY(0);
+        }
+        setStickDirection(UP, false);
+        setStickDirection(DOWN, false);
+        setStickDirection(LEFT, false);
+        setStickDirection(RIGHT, false);
+        Native.setAnalogLeft(0, 0);
+    }
+
+    private float analogEditStartX, analogEditStartY;
+    private float analogEditStartTx, analogEditStartTy;
+    private float analogPinchStartDist, analogPinchStartScale;
+
+    private boolean handleAnalogTouch(View view, MotionEvent event) {
+        if (screenEditMode) return true;
+        if (editMode) {
+            selectedControl = "analog";
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                analogEditStartX = event.getRawX();
+                analogEditStartY = event.getRawY();
+                analogEditStartTx = analogView.getTranslationX();
+                analogEditStartTy = analogView.getTranslationY();
+                highlightSelectedControl();
+            } else if (action == MotionEvent.ACTION_POINTER_DOWN
+                    && event.getPointerCount() >= 2) {
+                analogPinchStartDist = Math.max(1f, (float) Math.hypot(
+                        event.getX(0) - event.getX(1),
+                        event.getY(0) - event.getY(1)));
+                analogPinchStartScale = storedScale("g", "analog");
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                if (event.getPointerCount() >= 2) {
+                    float dist = Math.max(1f, (float) Math.hypot(
+                            event.getX(0) - event.getX(1),
+                            event.getY(0) - event.getY(1)));
+                    float next = Math.max(0.4f, Math.min(3f,
+                            analogPinchStartScale * dist
+                                    / analogPinchStartDist));
+                    prefs.edit().putFloat(
+                            ctrlPrefix() + "g_analog_s", next).apply();
+                    saveControlTransform("g", "analog", analogView);
+                    applyControlLayout();
+                } else {
+                    analogView.setTranslationX(analogEditStartTx
+                            + event.getRawX() - analogEditStartX);
+                    analogView.setTranslationY(analogEditStartTy
+                            + event.getRawY() - analogEditStartY);
+                    clampViewToRoot(analogView,
+                            visualBounds(analogView), 1f);
+                    updateEditorLabel();
+                }
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL
+                    || action == MotionEvent.ACTION_POINTER_UP) {
+                saveControlTransform("g", "analog", analogView);
+                applyControlLayout();
+                highlightSelectedControl();
+            }
+            return true;
+        }
+        int action = event.getActionMasked();
+        int index = event.getActionIndex();
+        int pointerId = event.getPointerId(index);
+        if (action == MotionEvent.ACTION_DOWN
+                || action == MotionEvent.ACTION_POINTER_DOWN) {
+            if (analogPointer != -1) return true;
+            analogPointer = pointerId;
+            updateAnalogStick(event.getX(index), event.getY(index));
+            vibratePress();
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            int i = event.findPointerIndex(analogPointer);
+            if (i >= 0) updateAnalogStick(event.getX(i), event.getY(i));
+        } else if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_POINTER_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            if (pointerId == analogPointer || action == MotionEvent.ACTION_CANCEL)
+                resetAnalogStick();
+        }
+        return true;
+    }
+
+    private void updateAnalogStick(float x, float y) {
+        if (analogView == null || analogKnob == null) return;
+        float cx = analogView.getWidth() / 2f;
+        float cy = analogView.getHeight() / 2f;
+        float dx = x - cx;
+        float dy = y - cy;
+        float max = dp(42);
+        float len = (float) Math.hypot(dx, dy);
+        if (len > max) {
+            dx = dx / len * max;
+            dy = dy / len * max;
+            len = max;
+        }
+        analogKnob.setTranslationX(dx);
+        analogKnob.setTranslationY(dy);
+        float nx = dx / max;
+        float ny = dy / max;
+        boolean active = len / max >= 0.30f;
+        setStickDirection(LEFT, active && nx < -0.38f);
+        setStickDirection(RIGHT, active && nx > 0.38f);
+        setStickDirection(UP, active && ny < -0.38f);
+        setStickDirection(DOWN, active && ny > 0.38f);
+        Native.setAnalogLeft(Math.round(nx * 32767),
+                Math.round(ny * 32767));
     }
 
     private Button plainBtn(String label, int wDp, int hDp) {
@@ -835,20 +1266,22 @@ public class EmulatorActivity extends Activity {
         b.setText(label);
         b.setContentDescription(label);
         b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(controlTextColor(label));
         b.setTextSize(label.length() > 2 ? 13 : 16);
         b.setLineSpacing(0, 1f);
         b.setMaxLines(1);
         b.setEllipsize(null);
         b.setIncludeFontPadding(false);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(buttonBg());
+        b.setBackground(buttonBg(label));
         b.setMinWidth(dp(48));
         b.setMinHeight(dp(48));
         b.setPadding(0, 0, 0, 0);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
         lp.setMargins(dp(2), dp(2), dp(2), dp(2));
         b.setLayoutParams(lp);
+        allControlButtons.add(b);
+        controlButtonLabels.put(b, label);
         return b;
     }
 
@@ -1549,6 +1982,7 @@ public class EmulatorActivity extends Activity {
 
     private boolean anyHeld(int id) {
         return heldTouch[id] || heldPad[id] || heldAxis[id] || heldMacro[id]
+                || heldStick[id]
                 || (id == MIC && micNoise);
     }
 
@@ -1569,7 +2003,8 @@ public class EmulatorActivity extends Activity {
     private void clearInputs() {
         macroCancel = true;
         for (int id = 0; id < 16; id++) {
-            heldTouch[id] = heldPad[id] = heldAxis[id] = heldMacro[id] = false;
+            heldTouch[id] = heldPad[id] = heldAxis[id] = heldMacro[id]
+                    = heldStick[id] = false;
             effectiveBtn[id] = false;
             touchCount[id] = 0;
             Native.setButton(id, false);
@@ -1584,6 +2019,11 @@ public class EmulatorActivity extends Activity {
         // el pointerId asignado al botón viejo y el siguiente toque en
         // la pantalla táctil perdía MOVE/UP (stylus pegado).
         if (controlRoot != null) controlRoot.clearPointers();
+        analogPointer = -1;
+        if (analogKnob != null) {
+            analogKnob.setTranslationX(0);
+            analogKnob.setTranslationY(0);
+        }
         Native.setTouch(false, 0, 0);
         padTouching = false;
         if (gameView != null) {
@@ -5249,6 +5689,10 @@ public class EmulatorActivity extends Activity {
         box.addView(sectionLabel("CONTROLES"));
         Button moveBtn = settingsBtn(box, null);
         Button ctrlProfileBtn = settingsBtn(box, null);
+        Button ctrlStyleBtn = settingsBtn(box, null);
+        Button ctrlColorBtn = settingsBtn(box, null);
+        Button ctrlShapeBtn = settingsBtn(box, null);
+        Button analogBtn = settingsBtn(box, null);
         Button sizeBtn = settingsBtn(box, null);
         Button alphaBtn = settingsBtn(box, null);
         Button resetCtrlBtn = settingsBtn(box, null);
@@ -5384,6 +5828,16 @@ public class EmulatorActivity extends Activity {
             ctrlProfileBtn.setText("Perfil de controles: " + ctrlProfile + " de 3 · "
                     + (orientKey().equals("land") ? "horizontal" : "vertical")
                     + " (cada perfil/orientación guarda lo suyo)");
+            ctrlStyleBtn.setText("🎨 Estilo de controles: "
+                    + CTRL_STYLE_NAMES[ctrlStyle]
+                    + " (Orange · DS original · GBA · Neón · Cristal)");
+            ctrlColorBtn.setText("🌈 Color de controles: "
+                    + CTRL_COLOR_NAMES[ctrlColor]);
+            ctrlShapeBtn.setText("⬢ Forma de botones: "
+                    + CTRL_SHAPE_NAMES[ctrlShape]);
+            analogBtn.setText("🕹 Palanca analógica: "
+                    + ANALOG_MODE_NAMES[analogMode]
+                    + " (la DS no tiene analógico: mueve la cruceta en 8 direcciones)");
             sizeBtn.setText("Tamaño general de botones: "
                     + Math.round(globalCtrlScale() * 100) + "% (sin recortes)");
             alphaBtn.setText("Opacidad general de botones: "
@@ -5583,6 +6037,32 @@ public class EmulatorActivity extends Activity {
             ctrlProfile = ctrlProfile >= 3 ? 1 : ctrlProfile + 1;
             prefs.edit().putInt("ctrl_profile", ctrlProfile).apply();
             applyControlLayout(); refresh.run();
+        });
+        ctrlStyleBtn.setOnClickListener(v -> {
+            ctrlStyle = (ctrlStyle + 1) % CTRL_STYLE_NAMES.length;
+            prefs.edit().putInt("ctrl_style", ctrlStyle).apply();
+            restyleControls(); refresh.run();
+            toast("Controles: " + CTRL_STYLE_NAMES[ctrlStyle]);
+        });
+        ctrlColorBtn.setOnClickListener(v -> {
+            ctrlColor = (ctrlColor + 1) % CTRL_COLOR_NAMES.length;
+            prefs.edit().putInt("ctrl_color", ctrlColor).apply();
+            restyleControls(); refresh.run();
+            toast("Color: " + CTRL_COLOR_NAMES[ctrlColor]);
+        });
+        ctrlShapeBtn.setOnClickListener(v -> {
+            ctrlShape = (ctrlShape + 1) % CTRL_SHAPE_NAMES.length;
+            prefs.edit().putInt("ctrl_shape", ctrlShape).apply();
+            restyleControls(); refresh.run();
+            toast("Forma: " + CTRL_SHAPE_NAMES[ctrlShape]);
+        });
+        analogBtn.setOnClickListener(v -> {
+            analogMode = (analogMode + 1) % ANALOG_MODE_NAMES.length;
+            prefs.edit().putInt("analog_mode", analogMode).apply();
+            applyAnalogMode(); applyControlLayout(); refresh.run();
+            toast(analogMode == 0 ? "Palanca apagada: cruceta normal"
+                    : "Palanca: " + ANALOG_MODE_NAMES[analogMode]
+                    + " · en Editar controles la mueves/pellizcas");
         });
         sizeBtn.setOnClickListener(v -> {
             float[] sizes = {0.7f, 0.85f, 1f, 1.15f, 1.3f, 1.5f, 1.75f, 2f};

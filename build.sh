@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.28: estilos de controles DS original/GBA/Neon/Cristal, colores, formas, palanca analogica y boton captura.
 # v2.27: ZIP/RAR/7z sin duplicar (referencias al original, un temporal en cache al jugar, Liberar espacio).
 # v2.26: aleatorio en vista actual, limpiar busqueda/filtros, tamano visible, tecla Buscar cierra teclado.
 # v2.25: rewind un solo hilo, mando desconectado suelta todo.
