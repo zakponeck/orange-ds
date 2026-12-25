@@ -61,6 +61,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -250,6 +251,7 @@ public class EmulatorActivity extends Activity {
     private TextView editorLabel;
     private Button editorModeBtn;
     private Button editorProfileBtn;
+    private Button editorHideBtn;
     private int ctrlScale = 1; // migración v<=2.7: 0 chico, 1 mediano, 2 grande
     private float ctrlAlpha = 1f;
     private int ctrlProfile = 1;
@@ -1127,8 +1129,6 @@ public class EmulatorActivity extends Activity {
 
     private void applyAnalogMode() {
         if (analogView != null) {
-            analogView.setVisibility(analogMode == 0
-                    ? View.GONE : View.VISIBLE);
             FrameLayout.LayoutParams lp =
                     (FrameLayout.LayoutParams) analogView.getLayoutParams();
             lp.bottomMargin = dp(analogMode == 2 ? 172 : 10);
@@ -1137,10 +1137,8 @@ public class EmulatorActivity extends Activity {
             analogView.bringToFront();
             if (editorScroll != null && editMode) editorScroll.bringToFront();
         }
-        if (dpadClusterView != null)
-            dpadClusterView.setVisibility(analogMode == 1
-                    ? View.INVISIBLE : View.VISIBLE);
-        if (analogMode == 0) resetAnalogStick();
+        applyHiddenControls();
+        if (analogMode == 0 || isControlHidden("analog")) resetAnalogStick();
     }
 
     private void setStickDirection(int id, boolean pressed) {
@@ -1371,6 +1369,247 @@ public class EmulatorActivity extends Activity {
         return "ctrl2_p" + ctrlProfile + "_" + orientKey() + "_";
     }
 
+    // ---- v2.29: ocultar/mostrar botón por botón ----
+    // Clave en el mismo ámbito que posición/tamaño: perfil de controles
+    // (P1-P3) + orientación (vertical/horizontal). Ocultar NO borra
+    // _x/_y/_s/_a: al mostrar vuelve exacto donde y como estaba.
+    // El menú ⚙ nunca es ocultable (es la vía de vuelta).
+    private static final String[][] HIDEABLE = {
+            {"btn_up", "Cruceta ▲"}, {"btn_down", "Cruceta ▼"},
+            {"btn_left", "Cruceta ◀"}, {"btn_right", "Cruceta ▶"},
+            {"btn_a", "Botón A"}, {"btn_b", "Botón B"},
+            {"btn_x", "Botón X"}, {"btn_y", "Botón Y"},
+            {"btn_l", "Botón L"}, {"btn_r", "Botón R"},
+            {"btn_select", "SELECT"}, {"btn_start", "START"},
+            {"btn_mic", "Micrófono 🎤"},
+            {"btn_swap", "Intercambiar pantallas ⇄"},
+            {"btn_lid", "Tapa ▭"}, {"btn_macro", "Macro M▶"},
+            {"btn_capture", "Captura 📸"},
+            {"analog", "Palanca analógica 🕹"}};
+
+    private String hidePrefKey(String key) {
+        return ctrlPrefix() + ("analog".equals(key)
+                ? "g_analog_hide" : "b_" + key + "_hide");
+    }
+
+    private boolean isControlHidden(String key) {
+        if (key == null || "btn_menu".equals(key)) return false;
+        return prefs.getBoolean(hidePrefKey(key), false);
+    }
+
+    private int hiddenControlCount() {
+        int n = 0;
+        for (String[] e : HIDEABLE) {
+            if ("analog".equals(e[0]) && analogMode == 0) continue;
+            if (isControlHidden(e[0])) n++;
+        }
+        return n;
+    }
+
+    private String hideableLabel(String key) {
+        for (String[] e : HIDEABLE) if (e[0].equals(key)) return e[1];
+        String l = controlLabels.get(key);
+        return l != null ? l : key;
+    }
+
+    private int touchIdForKey(String key) {
+        switch (key) {
+            case "btn_up": return UP; case "btn_down": return DOWN;
+            case "btn_left": return LEFT; case "btn_right": return RIGHT;
+            case "btn_a": return A; case "btn_b": return B;
+            case "btn_x": return X; case "btn_y": return Y;
+            case "btn_l": return L; case "btn_r": return R;
+            case "btn_select": return SELECT; case "btn_start": return START;
+            case "btn_mic": return MIC; case "btn_swap": return SWAP;
+            case "btn_lid": return LID;
+            default: return -1;
+        }
+    }
+
+    private void setControlHidden(String key, boolean hide) {
+        if ("btn_menu".equals(key)) return; // ⚙ siempre visible
+        prefs.edit().putBoolean(hidePrefKey(key), hide).apply();
+        if (hide) {
+            // Soltar cualquier pulsación táctil en curso de ese botón.
+            if ("analog".equals(key)) resetAnalogStick();
+            int id = touchIdForKey(key);
+            if (id >= 0) {
+                touchCount[id] = 0;
+                if (heldTouch[id]) setHeld(heldTouch, id, false);
+                Button b = editableButtons.get(key);
+                if (b != null) b.setPressed(false);
+            }
+        }
+        applyControlLayout();
+        applyHiddenControls();
+        highlightSelectedControl();
+    }
+
+    private void showAllControls() {
+        SharedPreferences.Editor ed = prefs.edit();
+        for (String[] e : HIDEABLE) ed.remove(hidePrefKey(e[0]));
+        ed.apply();
+        applyControlLayout();
+        applyHiddenControls();
+        highlightSelectedControl();
+    }
+
+    // En juego: oculto = INVISIBLE (no se dibuja, conserva su hueco en
+    // el layout para que nada se mueva y hitButton lo salta: sin toques).
+    // En Editar controles: fantasma semitransparente, arrastrable.
+    private void applyHiddenControls() {
+        for (java.util.Map.Entry<String, Button> e : editableButtons.entrySet()) {
+            boolean hidden = isControlHidden(e.getKey());
+            e.getValue().setVisibility(hidden && !editMode
+                    ? View.INVISIBLE : View.VISIBLE);
+            if (hidden && !editMode) e.getValue().setPressed(false);
+        }
+        if (analogView != null) {
+            analogView.setVisibility(analogMode == 0 ? View.GONE
+                    : isControlHidden("analog") && !editMode
+                            ? View.INVISIBLE : View.VISIBLE);
+        }
+        if (dpadClusterView != null)
+            dpadClusterView.setVisibility(analogMode == 1
+                    ? View.INVISIBLE : View.VISIBLE);
+        if (editorHideBtn != null) {
+            int n = hiddenControlCount();
+            editorHideBtn.setText(n > 0 ? "👁 " + n : "👁");
+            editorHideBtn.setContentDescription(
+                    "Ocultar o mostrar botones (" + n + " ocultos)");
+        }
+    }
+
+    private void confirmHide(String key, String warning, Runnable onConfirm) {
+        new AlertDialog.Builder(this)
+                .setTitle("🙈 Ocultar " + hideableLabel(key))
+                .setMessage(warning
+                        + "\n\nNo se borra: conserva posición y tamaño, y lo "
+                        + "muestras de nuevo en ⚙ → CONTROLES → 👁 Ocultar / "
+                        + "mostrar, o con 👁 en Editar controles.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Ocultar igual", (d, w) -> onConfirm.run())
+                .show();
+    }
+
+    /** Lista 👁: palomita = visible. Ámbito perfil + orientación. */
+    private void showHideShowDialog(Runnable onDone) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        TextView note = new TextView(this);
+        note.setText("Palomita = visible. Se guarda para el perfil "
+                + ctrlProfile + " en "
+                + (orientKey().equals("land") ? "horizontal" : "vertical")
+                + " (cada perfil/orientación lo suyo). Ocultar no borra "
+                + "posición ni tamaño; en Editar controles el oculto se ve "
+                + "fantasma y se puede arrastrar. El menú ⚙ nunca se oculta.");
+        note.setTextColor(theme.textMuted);
+        note.setTextSize(13);
+        note.setLineSpacing(0, 1.15f);
+        box.addView(note);
+        java.util.Map<String, CheckBox> boxes = new java.util.LinkedHashMap<>();
+        for (String[] e : HIDEABLE) {
+            String key = e[0];
+            if ("analog".equals(key) && analogMode == 0) continue;
+            CheckBox cb = new CheckBox(this);
+            String label = e[1];
+            if ("analog".equals(key) && analogMode == 1)
+                label += " (reemplaza la cruceta)";
+            if (key.startsWith("btn_") && analogMode == 1
+                    && ("btn_up".equals(key) || "btn_down".equals(key)
+                    || "btn_left".equals(key) || "btn_right".equals(key)))
+                label += " (reemplazada por la palanca)";
+            cb.setText(label);
+            cb.setTextColor(Color.WHITE);
+            cb.setTextSize(16);
+            cb.setMinHeight(dp(52));
+            cb.setChecked(!isControlHidden(key));
+            boolean[] suppress = {false};
+            cb.setOnCheckedChangeListener((v, checked) -> {
+                if (suppress[0]) return;
+                if (checked) {
+                    setControlHidden(key, false);
+                    toast("👁 Visible: " + hideableLabel(key));
+                    if (onDone != null) onDone.run();
+                    return;
+                }
+                // Avisos donde ocultar deja sin dirección táctil.
+                String warn = null;
+                if ("analog".equals(key) && analogMode == 1)
+                    warn = "La palanca está reemplazando la cruceta: si la "
+                            + "ocultas te quedas sin cruceta táctil (solo "
+                            + "mando físico) hasta mostrarla o apagar la "
+                            + "palanca.";
+                else if (analogMode == 1 && key.startsWith("btn_")
+                        && touchIdForKey(key) >= UP
+                        && touchIdForKey(key) <= RIGHT)
+                    warn = "La cruceta ya está reemplazada por la palanca; "
+                            + "ocultar esta dirección hará que siga oculta "
+                            + "cuando apagues la palanca.";
+                else if (analogMode == 0 && touchIdForKey(key) >= UP
+                        && touchIdForKey(key) <= RIGHT) {
+                    int visibleDirs = 0;
+                    for (String d : new String[]{"btn_up", "btn_down",
+                            "btn_left", "btn_right"})
+                        if (!d.equals(key) && !isControlHidden(d)) visibleDirs++;
+                    if (visibleDirs == 0)
+                        warn = "Es la última dirección visible de la "
+                                + "cruceta y la palanca está apagada: te "
+                                + "quedas sin cruceta táctil (solo mando "
+                                + "físico) hasta mostrarla.";
+                }
+                if (warn == null) {
+                    setControlHidden(key, true);
+                    toast("🙈 Oculto: " + hideableLabel(key));
+                    if (onDone != null) onDone.run();
+                } else {
+                    // Revertir la palomita hasta confirmar.
+                    suppress[0] = true;
+                    cb.setChecked(true);
+                    suppress[0] = false;
+                    confirmHide(key, warn, () -> {
+                        setControlHidden(key, true);
+                        suppress[0] = true;
+                        cb.setChecked(false);
+                        suppress[0] = false;
+                        toast("🙈 Oculto: " + hideableLabel(key));
+                        if (onDone != null) onDone.run();
+                    });
+                }
+            });
+            boxes.put(key, cb);
+            box.addView(cb);
+        }
+        if (analogMode == 0) {
+            TextView off = new TextView(this);
+            off.setText("🕹 Palanca analógica: apagada (actívala en "
+                    + "CONTROLES para poder ocultarla/mostrarla).");
+            off.setTextColor(theme.textFaint);
+            off.setTextSize(13);
+            off.setPadding(0, dp(8), 0, dp(4));
+            box.addView(off);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        int n = hiddenControlCount();
+        new AlertDialog.Builder(this)
+                .setTitle("👁 Ocultar / mostrar botones"
+                        + (n > 0 ? " (" + n + (n == 1 ? " oculto)" : " ocultos)") : ""))
+                .setView(scroll)
+                .setNeutralButton("Mostrar todos", (d, w) -> {
+                    showAllControls();
+                    toast("👁 Todos los botones visibles (perfil "
+                            + ctrlProfile + ", "
+                            + (orientKey().equals("land")
+                                    ? "horizontal" : "vertical") + ")");
+                    if (onDone != null) onDone.run();
+                })
+                .setPositiveButton("Listo", null)
+                .show();
+    }
+
+
     private float legacyGlobalScale() {
         return ctrlScale == 0 ? 0.82f : ctrlScale == 2 ? 1.22f : 1f;
     }
@@ -1507,8 +1746,11 @@ public class EmulatorActivity extends Activity {
             view.setPivotY(view.getHeight() / 2f);
             view.setScaleX(scale);
             view.setScaleY(scale);
-            view.setAlpha(Math.max(0.2f, Math.min(1f,
-                    globalAlpha * storedAlpha("g", key))));
+            float clusterAlpha = Math.max(0.2f, Math.min(1f,
+                    globalAlpha * storedAlpha("g", key)));
+            if (editMode && isControlHidden(key))
+                clusterAlpha = Math.min(clusterAlpha, 0.3f); // fantasma
+            view.setAlpha(clusterAlpha);
             view.setTranslationX(storedTranslation("g", key, "x"));
             view.setTranslationY(storedTranslation("g", key, "y"));
         }
@@ -1520,7 +1762,10 @@ public class EmulatorActivity extends Activity {
             button.setPivotY(button.getHeight() / 2f);
             button.setScaleX(scale);
             button.setScaleY(scale);
-            button.setAlpha(Math.max(0.2f, Math.min(1f, storedAlpha("b", key))));
+            float btnAlpha = Math.max(0.2f, Math.min(1f, storedAlpha("b", key)));
+            if (editMode && isControlHidden(key))
+                btnAlpha = Math.min(btnAlpha, 0.3f); // fantasma en editor
+            button.setAlpha(btnAlpha);
             button.setTranslationX(storedTranslation("b", key, "x"));
             button.setTranslationY(storedTranslation("b", key, "y"));
         }
@@ -1543,6 +1788,7 @@ public class EmulatorActivity extends Activity {
             clampViewToRoot(entry.getValue(),
                     clusterVisualBounds(entry.getKey(), entry.getValue()), 1f);
         }
+        applyHiddenControls();
         updateEditorLabel();
     }
 
@@ -1604,6 +1850,9 @@ public class EmulatorActivity extends Activity {
             highlightSelectedControl();
         });
         editorBar.addView(editorProfileBtn);
+        editorHideBtn = editorButton("👁", v -> showHideShowDialog(null));
+        editorHideBtn.setContentDescription("Ocultar o mostrar botones");
+        editorBar.addView(editorHideBtn);
         editorBar.addView(editorButton("↩", v -> resetSelectedControl()));
         editorBar.addView(editorButton("✓", v -> finishEdit()));
 
@@ -1648,7 +1897,9 @@ public class EmulatorActivity extends Activity {
         View view = selectedView();
         float scale = view != null ? view.getScaleX() : 1f;
         if (!editIndividual) scale /= Math.max(0.01f, globalCtrlScale());
+        boolean selHidden = isControlHidden(selectedControl);
         editorLabel.setText((editIndividual ? "Botón: " : "Grupo: ") + label
+                + (selHidden ? " 🙈 oculto" : "")
                 + " · " + Math.round(scale * 100) + "% · "
                 + (orientKey().equals("land") ? "horizontal" : "vertical"));
         if (editorModeBtn != null)
@@ -1684,8 +1935,9 @@ public class EmulatorActivity extends Activity {
             editorScroll.bringToFront();
         }
         applyControlLayout();
+        applyHiddenControls();
         highlightSelectedControl();
-        toast("Arrastra a cualquier punto · pellizca para tamaño · ✓ para terminar");
+        toast("Arrastra a cualquier punto · pellizca tamaño · 👁 ocultar/mostrar · ✓ terminar");
     }
 
     private void resizeSelected(float factor) {
@@ -1725,10 +1977,12 @@ public class EmulatorActivity extends Activity {
             editor.remove("ctrl_" + orientKey() + "_" + selectedControl + "_x");
             editor.remove("ctrl_" + orientKey() + "_" + selectedControl + "_y");
         }
+        editor.remove(hidePrefKey(selectedControl));
         editor.apply();
         applyControlLayout();
+        applyHiddenControls();
         highlightSelectedControl();
-        toast("Restablecido: " + controlLabels.get(selectedControl));
+        toast("Restablecido y visible: " + controlLabels.get(selectedControl));
     }
 
     private void resetCurrentControlProfile() {
@@ -2189,6 +2443,7 @@ public class EmulatorActivity extends Activity {
         if (editorScroll != null) editorScroll.setVisibility(View.GONE);
         highlightSelectedControl();
         applyControlLayout();
+        applyHiddenControls();
         paused = false;
         clearInputs();
         audioFlushRequested = true;
@@ -5688,6 +5943,7 @@ public class EmulatorActivity extends Activity {
 
         box.addView(sectionLabel("CONTROLES"));
         Button moveBtn = settingsBtn(box, null);
+        Button hideShowBtn = settingsBtn(box, null);
         Button ctrlProfileBtn = settingsBtn(box, null);
         Button ctrlStyleBtn = settingsBtn(box, null);
         Button ctrlColorBtn = settingsBtn(box, null);
@@ -5772,8 +6028,8 @@ public class EmulatorActivity extends Activity {
         moveTopBtn.setText("🖥 Mover pantalla superior (arrastrar · pellizcar · ⚙ terminar)");
         moveBottomBtn.setText("🖥 Mover pantalla inferior (arrastrar · pellizcar · ⚙ terminar)");
         resetScreenBtn.setText("↩ Restablecer pantallas");
-        moveBtn.setText("✋ Editar controles (mover a cualquier punto · pellizcar tamaño)");
-        resetCtrlBtn.setText("↩ Restablecer acomodo " + ("port".equals(orientKey()) ? "vertical" : "horizontal") + " (perfil " + ctrlProfile + ")");
+        moveBtn.setText("✋ Editar controles (mover a cualquier punto · pellizcar tamaño · 👁 ocultar/mostrar)");
+        resetCtrlBtn.setText("↩ Restablecer acomodo y mostrar ocultos " + ("port".equals(orientKey()) ? "vertical" : "horizontal") + " (perfil " + ctrlProfile + ")");
         remapBtn.setText("🎮 Remapear mando físico…");
         textureBtn.setOnLongClickListener(v -> {
             if (textureFile().delete()) {
@@ -5825,6 +6081,13 @@ public class EmulatorActivity extends Activity {
                     + (batteryTempTenths > 0
                         ? String.format(Locale.US, " (%.1f°C)", batteryTempTenths / 10.0) : "")
                     + (thermalLimited ? " · limitando salto" : ""));
+            int hiddenN = hiddenControlCount();
+            hideShowBtn.setText("👁 Ocultar / mostrar botón por botón"
+                    + (hiddenN > 0 ? " (" + hiddenN
+                            + (hiddenN == 1 ? " oculto" : " ocultos") + ")" : "")
+                    + " · perfil " + ctrlProfile + " "
+                    + (orientKey().equals("land") ? "horizontal" : "vertical")
+                    + " · ⚙ nunca se oculta");
             ctrlProfileBtn.setText("Perfil de controles: " + ctrlProfile + " de 3 · "
                     + (orientKey().equals("land") ? "horizontal" : "vertical")
                     + " (cada perfil/orientación guarda lo suyo)");
@@ -6297,6 +6560,7 @@ public class EmulatorActivity extends Activity {
             dialog.dismiss();
             startControlEdit();
         });
+        hideShowBtn.setOnClickListener(v -> showHideShowDialog(refresh));
         java.util.function.IntConsumer startScreenEdit = idx -> {
             if (screenMode != 0) {
                 toast("Mover pantallas solo en modo Doble movable");
