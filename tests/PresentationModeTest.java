@@ -40,6 +40,14 @@ public class PresentationModeTest {
                 "cuadro mayor no se degrada a 480p");
         check(PresentationMode.scaledSize(256, 480, 1) == 0,
                 "igual al destino: directo");
+        // v2.31: guarda anti doble-toque.
+        TapGate gate = new TapGate();
+        check(gate.tryAcquire("play", 1000, 1500), "primer toque pasa");
+        check(!gate.tryAcquire("play", 1100, 1500), "doble toque bloqueado");
+        check(gate.tryAcquire("menu", 1100, 700), "otra clave no bloqueada");
+        check(gate.tryAcquire("play", 2500, 1500), "tras ventana pasa");
+        gate.reset("play");
+        check(gate.tryAcquire("play", 2600, 1500), "reset libera la clave");
         System.out.println("PresentationModeTest OK");
     }
 }

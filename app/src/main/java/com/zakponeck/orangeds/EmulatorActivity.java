@@ -189,6 +189,12 @@ public class EmulatorActivity extends Activity {
     private volatile boolean editMode = false;
     private volatile boolean screenEditMode = false;
     private volatile boolean settingsOpen = false;
+    // v2.31: guarda anti doble-toque (reiniciar, estados, ocultar).
+    private final TapGate tapGate = new TapGate();
+    private boolean gate(String key, long windowMs) {
+        return tapGate.tryAcquire(key,
+                android.os.SystemClock.elapsedRealtime(), windowMs);
+    }
     private volatile boolean audioFlushRequested = false;
     private volatile boolean jitOn;
     private volatile int jitBlock;
@@ -1508,6 +1514,7 @@ public class EmulatorActivity extends Activity {
 
     /** Lista 👁: palomita = visible. Ámbito perfil + orientación. */
     private void showHideShowDialog(Runnable onDone) {
+        if (!gate("hide-show", 700)) return;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), dp(8));
@@ -1700,8 +1707,10 @@ public class EmulatorActivity extends Activity {
     private void capScaleToRoot(View view, Rect bounds) {
         if (rootView == null || rootView.getWidth() <= 0 || rootView.getHeight() <= 0)
             return;
-        float availW = Math.max(dp(48), rootView.getWidth() - dp(8));
-        float availH = Math.max(dp(48), rootView.getHeight() - dp(8));
+        float availW = Math.max(dp(48),
+                rootView.getWidth() - safeLeft - safeRight - dp(8));
+        float availH = Math.max(dp(48),
+                rootView.getHeight() - safeTop - safeBottom - dp(8));
         float factor = Math.min(1f, Math.min(availW / Math.max(1f, bounds.width()),
                 availH / Math.max(1f, bounds.height())));
         if (factor < 1f) {
@@ -1713,15 +1722,18 @@ public class EmulatorActivity extends Activity {
     private void clampViewToRoot(View view, Rect bounds, float parentScale) {
         if (rootView == null || rootView.getWidth() <= 0 || rootView.getHeight() <= 0)
             return;
+        // v2.31: dentro del área segura (notch y barra de navegación),
+        // no solo dentro de la pantalla: un botón movido a mano ya no
+        // queda bajo los gestos/botones del sistema.
         int margin = dp(4);
+        int loX = safeLeft + margin, hiX = rootView.getWidth() - safeRight - margin;
+        int loY = safeTop + margin, hiY = rootView.getHeight() - safeBottom - margin;
         int dx = 0;
         int dy = 0;
-        if (bounds.left < margin) dx = margin - bounds.left;
-        else if (bounds.right > rootView.getWidth() - margin)
-            dx = rootView.getWidth() - margin - bounds.right;
-        if (bounds.top < margin) dy = margin - bounds.top;
-        else if (bounds.bottom > rootView.getHeight() - margin)
-            dy = rootView.getHeight() - margin - bounds.bottom;
+        if (bounds.left < loX) dx = loX - bounds.left;
+        else if (bounds.right > hiX) dx = hiX - bounds.right;
+        if (bounds.top < loY) dy = loY - bounds.top;
+        else if (bounds.bottom > hiY) dy = hiY - bounds.bottom;
         float divisor = Math.max(0.05f, parentScale);
         if (dx != 0) view.setTranslationX(view.getTranslationX() + dx / divisor);
         if (dy != 0) view.setTranslationY(view.getTranslationY() + dy / divisor);
@@ -1941,6 +1953,9 @@ public class EmulatorActivity extends Activity {
 
     private void startControlEdit() {
         editMode = true;
+        // v2.31: pausar de verdad al editar (antes el diálogo se
+        // cerraba antes de activar editMode y el juego seguía).
+        paused = true;
         clearInputs();
         if (selectedControl == null || selectedView() == null)
             selectedControl = editIndividual ? "btn_up" : "dpad";
@@ -5905,6 +5920,8 @@ public class EmulatorActivity extends Activity {
     }
 
     private void showSettings() {
+        // v2.31: doble toque en ⚙/Atrás no apila dos Ajustes.
+        if (settingsOpen) return;
         updateBattery();
         paused = true;
         settingsOpen = true;
@@ -6593,8 +6610,8 @@ public class EmulatorActivity extends Activity {
                 .setPositiveButton("Seguir jugando", null)
                 .create();
         moveBtn.setOnClickListener(v -> {
-            dialog.dismiss();
             startControlEdit();
+            dialog.dismiss();
         });
         hideShowBtn.setOnClickListener(v -> showHideShowDialog(refresh));
         java.util.function.IntConsumer startScreenEdit = idx -> {
@@ -6613,6 +6630,7 @@ public class EmulatorActivity extends Activity {
         moveTopBtn.setOnClickListener(v -> startScreenEdit.accept(0));
         moveBottomBtn.setOnClickListener(v -> startScreenEdit.accept(1));
         restartBtn.setOnClickListener(v -> {
+            if (!gate("restart-confirm", 700)) return;
             new AlertDialog.Builder(this)
                     .setTitle("↻ Reiniciar juego")
                     .setMessage("¿Reiniciar el juego desde el principio? "
@@ -6653,6 +6671,7 @@ public class EmulatorActivity extends Activity {
 
     // 10 slots con miniatura y fecha; mantener pulsado borra el slot.
     private void stateDialog(boolean saving) {
+        if (!gate(saving ? "state-save" : "state-load", 700)) return;
         final boolean dsi = statesDisabled();
         if (dsi)
             toast("DSi experimental: se intenta con respaldo del .sav; "

@@ -2,6 +2,7 @@
 # Orange DS — compila núcleo melonDS libretro (GPL-3.0) + puente propio
 # + APK universal firmado: arm64-v8a/x86_64 con JIT, armeabi-v7a/x86
 # con intérprete (melonDS no tiene JIT de 32 bits).
+# v2.31: pulido doble-toque/menus, pausa al editar controles, clamp con insets seguros, pruebas JVM en build.
 # v2.30: selector resolucion de presentacion Original/480p/720p/1080p suave en Ajustes (biblioteca, por juego y en partida; interno 1x honesto, intermedio bilineal Canvas/GPU).
 # v2.29: ocultar/mostrar boton por boton (👁 en CONTROLES y Editar controles, fantasma en editor, por perfil/orientacion, menu nunca oculto).
 # v2.28: estilos de controles DS original/GBA/Neon/Cristal, colores, formas, palanca analogica y boton captura.
@@ -34,6 +35,17 @@ MELONDS_COMMIT="4081e8358e66f1ea11879560be6b813dfeaab75a"
 WORK="${WORK:-$ROOT/.build}"
 mkdir -p "$WORK"
 export PATH="$JAVA_HOME/bin:$PATH"
+
+# Pruebas JVM de lógica pura (presentación honesta + guarda doble-toque).
+if [ -f tests/PresentationModeTest.java ]; then
+  TEST_OUT="$(mktemp -d)"
+  javac -encoding UTF-8 -d "$TEST_OUT" \
+    app/src/main/java/com/zakponeck/orangeds/PresentationMode.java \
+    app/src/main/java/com/zakponeck/orangeds/TapGate.java \
+    tests/PresentationModeTest.java
+  java -cp "$TEST_OUT" com.zakponeck.orangeds.PresentationModeTest
+  rm -rf "$TEST_OUT"
+fi
 
 # 1) Núcleo melonDS fijado por commit (GPL-3.0, ver docs/LICENCIAS.md)
 if [ ! -d "$ROOT/core/.git" ]; then

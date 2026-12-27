@@ -88,6 +88,12 @@ public class MainActivity extends Activity {
     private EditText searchEdit;
     private TextView importNotice;
     private boolean drawerOpen = false;
+    // v2.31: guarda anti doble-toque (jugar, selector y menús).
+    private final TapGate tapGate = new TapGate();
+    private boolean gate(String key, long windowMs) {
+        return tapGate.tryAcquire(key,
+                android.os.SystemClock.elapsedRealtime(), windowMs);
+    }
     // ROM recién importada/escaneada: se resalta y se pone arriba un rato
     // para que Brandon la vea sí o sí tras importar, aunque hubiera filtro.
     private final java.util.Set<String> highlightedRoms = new java.util.HashSet<>();
@@ -339,6 +345,7 @@ public class MainActivity extends Activity {
         add.setTextColor(theme.accentSoft);
         add.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         add.setOnClickListener(v -> {
+            if (!gate("pick-rom", 900)) return;
             if (importing) { toast("Ya hay una importación en curso…"); return; }
             setDrawerOpen(false, false);
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -785,6 +792,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        tapGate.reset("play");
         if (grid != null) refresh(false);
         maybeAutoBackup();
     }
@@ -847,6 +855,9 @@ public class MainActivity extends Activity {
     /** Barra lateral deslizable: entra/sale con animación y velo. */
     private void setDrawerOpen(boolean open, boolean animate) {
         if (drawer == null || drawerScrim == null) return;
+        // v2.31: pedir el estado ya activo no reinicia la animación.
+        if (open == drawerOpen
+                && (drawer.getVisibility() == View.VISIBLE) == open) return;
         drawerOpen = open;
         int w = drawer.getWidth() > 0 ? drawer.getWidth() : dp(272);
         drawer.animate().cancel();
@@ -1696,6 +1707,8 @@ public class MainActivity extends Activity {
     private void play(File rom) { play(rom, false); }
 
     private void play(File rom, boolean openMultiplayer) {
+        // v2.31: doble toque en una tarjeta abría dos emuladores.
+        if (rom == null || !gate("play", 1500)) return;
         prefs.edit().putLong("played_" + rom.getName(), System.currentTimeMillis()).apply();
         Intent i = new Intent(this, EmulatorActivity.class);
         i.putExtra("rom", rom.getAbsolutePath());
@@ -1704,6 +1717,7 @@ public class MainActivity extends Activity {
     }
 
     private void gameMenu(File rom) {
+        if (rom == null || !gate("game-menu:" + rom.getName(), 700)) return;
         String base = baseNameOf(rom);
         boolean fav = prefs.getBoolean("fav_" + rom.getName(), false);
         String gbaName = prefs.getString(gamePrefixOf(rom) + "gba_name", null);
@@ -1973,6 +1987,11 @@ public class MainActivity extends Activity {
     /** Colecciones = etiquetas con gestión completa: crear eligiendo
      *  juegos, ver (filtra la biblioteca), renombrar y quitar de todos. */
     private void collectionsDialog() {
+        if (!gate("collections", 700)) return;
+        collectionsDialogInner();
+    }
+
+    private void collectionsDialogInner() {
         java.util.Map<String, Integer> counts =
                 new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (File rom : libraryRoms())
@@ -2057,9 +2076,9 @@ public class MainActivity extends Activity {
                             + (skipped > 0 ? ", " + skipped
                                     + " sin espacio (máx. 8 etiquetas)" : ""));
                     refresh();
-                    collectionsDialog();
+                    collectionsDialogInner();
                 })
-                .setNegativeButton("Cancelar", (d, w) -> collectionsDialog())
+                .setNegativeButton("Cancelar", (d, w) -> collectionsDialogInner())
                 .show();
     }
 
@@ -2089,14 +2108,14 @@ public class MainActivity extends Activity {
                                     toast("Colección quitada de " + n
                                             + " juegos");
                                     refresh();
-                                    collectionsDialog();
+                                    collectionsDialogInner();
                                 })
                                 .setNegativeButton("Cancelar",
-                                        (dd, w) -> collectionsDialog())
+                                        (dd, w) -> collectionsDialogInner())
                                 .show();
                     }
                 })
-                .setNegativeButton("Volver", (d, w) -> collectionsDialog())
+                .setNegativeButton("Volver", (d, w) -> collectionsDialogInner())
                 .show();
     }
 
@@ -2119,9 +2138,9 @@ public class MainActivity extends Activity {
                         setLibraryFilter("all", clean);
                     toast("Colección renombrada en " + n + " juegos");
                     refresh();
-                    collectionsDialog();
+                    collectionsDialogInner();
                 })
-                .setNegativeButton("Cancelar", (d, w) -> collectionsDialog())
+                .setNegativeButton("Cancelar", (d, w) -> collectionsDialogInner())
                 .show();
     }
 
@@ -2152,6 +2171,7 @@ public class MainActivity extends Activity {
     }
 
     private void statsDialog() {
+        if (!gate("stats", 700)) return;
         List<File> roms = libraryRoms();
         long totalPlay = 0;
         File mostPlayed = null;
@@ -3411,6 +3431,11 @@ public class MainActivity extends Activity {
     }
 
     private void systemDialog() {
+        if (!gate("system", 700)) return;
+        systemDialogInner();
+    }
+
+    private void systemDialogInner() {
         String[] items = new String[SYSTEM_FILES.length];
         for (int i = 0; i < SYSTEM_FILES.length; i++) {
             File f = new File(systemDir, SYSTEM_FILES[i]);
@@ -3434,7 +3459,7 @@ public class MainActivity extends Activity {
                     .setMessage("No está importado. Elige tu archivo «" + name
                             + "» (el nombre debe coincidir exactamente).")
                     .setPositiveButton("Importar…", (d, w) -> pickSystemFiles())
-                    .setNegativeButton("Cancelar", (d, w) -> systemDialog())
+                    .setNegativeButton("Cancelar", (d, w) -> systemDialogInner())
                     .show();
             return;
         }
@@ -3453,14 +3478,14 @@ public class MainActivity extends Activity {
                                 .setPositiveButton("Borrar", (dd, w) -> {
                                     toast(f.delete() ? name + " borrado"
                                             : "No se pudo borrar " + name);
-                                    systemDialog();
+                                    systemDialogInner();
                                 })
                                 .setNegativeButton("Cancelar",
-                                        (dd, w) -> systemDialog())
+                                        (dd, w) -> systemDialogInner())
                                 .show();
                     }
                 })
-                .setNegativeButton("Volver", (d, w) -> systemDialog())
+                .setNegativeButton("Volver", (d, w) -> systemDialogInner())
                 .show();
     }
 
@@ -3665,7 +3690,7 @@ public class MainActivity extends Activity {
             }
             if (uris.isEmpty()) return;
             runBusy("import-system", () -> importSystemFiles(uris),
-                    "No se pudo importar: ", "", this::systemDialog);
+                    "No se pudo importar: ", "", this::systemDialogInner);
             return;
         }
         Uri uri = data.getData();
@@ -4013,6 +4038,7 @@ public class MainActivity extends Activity {
 
     /** Limpieza visible: temporales + convertir copias a referencias. */
     private void showFreeSpace() {
+        if (!gate("free-space", 700)) return;
         long internal = 0, referenced = 0;
         int copies = 0, refs = 0;
         File[] files = romsDir.listFiles((d, n) -> isRomName(n));
