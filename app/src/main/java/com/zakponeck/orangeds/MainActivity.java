@@ -94,6 +94,12 @@ public class MainActivity extends Activity {
         return tapGate.tryAcquire(key,
                 android.os.SystemClock.elapsedRealtime(), windowMs);
     }
+    // v2.32: los diálogos/avisos que llegan tarde (red, lote, importación)
+    // no se muestran si ya saliste: antes podían cerrar la app con
+    // BadToken al mostrar un diálogo sobre una actividad terminada.
+    private boolean uiAlive() {
+        return !destroyed && !isFinishing() && !isDestroyed();
+    }
     // ROM recién importada/escaneada: se resalta y se pone arriba un rato
     // para que Brandon la vea sí o sí tras importar, aunque hubiera filtro.
     private final java.util.Set<String> highlightedRoms = new java.util.HashSet<>();
@@ -740,6 +746,39 @@ public class MainActivity extends Activity {
             toast(next ? "WebDAV automático activado: sube el último juego "
                     + "al volver a la biblioteca si cambió su partida"
                     : "WebDAV automático desactivado");
+        });
+        // v2.32: novedades y límites honestos visibles en Ajustes.
+        Button newsButton = settingsButton(settingsPanel,
+                "✨ Novedades v" + appVersionName() + ", qué probar y límites");
+        newsButton.setContentDescription(
+                "Novedades de esta versión, qué probar y límites honestos");
+        newsButton.setOnClickListener(v -> {
+            if (!uiAlive()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("✨ Orange DS v" + appVersionName())
+                    .setMessage("Novedades: los avisos que llegan tarde "
+                            + "(buscar actualización, portadas en lote, "
+                            + "importación y diagnóstico de red) ya no "
+                            + "cierran la app si saliste mientras "
+                            + "trabajaban, y las posiciones guardadas de "
+                            + "controles y pantallas se sanean al cargar: "
+                            + "un valor corrupto o de otro equipo ya no "
+                            + "deja un botón o una pantalla fuera de la "
+                            + "vista.\n\nQué probar: busca actualización "
+                            + "y sal de la app antes de que responda; "
+                            + "mueve controles y pantallas, cierra y "
+                            + "vuelve a entrar (deben quedar donde los "
+                            + "dejaste); edita controles en vertical y "
+                            + "horizontal.\n\nLímites honestos: interno "
+                            + "1x (256x192 por pantalla), sin render "
+                            + "interno 2x/3x/HD en Android; 480p/720p/"
+                            + "1080p suave solo reescalan el cuadro ya "
+                            + "dibujado. Sin juegos ni BIOS incluidos. "
+                            + "Créditos: zakponeck · "
+                            + "vargvikernes05@gmail.com · núcleo melonDS "
+                            + "GPL-3.0.")
+                    .setPositiveButton("Entendido", null)
+                    .show();
         });
         settingsNote = new TextView(this);
         settingsNote.setTextColor(theme.textMuted);
@@ -1874,6 +1913,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             boolean ok = fetchCoverOnline(rom);
             runOnUiThread(() -> {
+                if (!uiAlive()) return;
                 if (ok) { coverCache.evictAll(); refresh(); }
                 if (announce) toast(ok ? "Portada online puesta"
                         : "No se encontró portada online con ese nombre; "
@@ -1926,9 +1966,9 @@ public class MainActivity extends Activity {
                 final int current = processed + 1;
                 final int foundSoFar = ok;
                 final String label = baseNameOf(rom).replace('_', ' ');
-                runOnUiThread(() -> progress.setText(current + " de "
+                runOnUiThread(() -> { if (uiAlive()) progress.setText(current + " de "
                         + missing.size() + " · " + label
-                        + "\nEncontradas: " + foundSoFar));
+                        + "\nEncontradas: " + foundSoFar); });
                 if (fetchCoverOnline(rom)) ok++;
                 processed++;
             }
@@ -1937,6 +1977,7 @@ public class MainActivity extends Activity {
             coversBatchRunning.set(false);
             runOnUiThread(() -> {
                 if (dialog.isShowing()) dialog.dismiss();
+                if (!uiAlive()) return;
                 coverCache.evictAll(); refresh();
                 toast((cancelled ? "Lote cancelado: " : "Portadas online: ")
                         + done + " encontradas de " + tried + " buscadas"
@@ -2311,7 +2352,7 @@ public class MainActivity extends Activity {
             final String error = msg, url = downloadUrl, version = latest;
             updateCheckRunning.set(false);
             runOnUiThread(() -> {
-                if (destroyed) return;
+                if (!uiAlive()) return;
                 if (error != null) { toast(error); return; }
                 String current = appVersionName();
                 int cmp = compareVersions(version, current);
@@ -3920,6 +3961,7 @@ public class MainActivity extends Activity {
                 setImporting(false);
                 java.util.List<String> reveal = pendingRevealNames;
                 pendingRevealNames = null;
+                if (!uiAlive()) return;
                 if (success && reveal != null && !reveal.isEmpty()) {
                     revealImportedRoms(reveal, m);
                 } else {

@@ -48,6 +48,15 @@ public class PresentationModeTest {
         check(gate.tryAcquire("play", 2500, 1500), "tras ventana pasa");
         gate.reset("play");
         check(gate.tryAcquire("play", 2600, 1500), "reset libera la clave");
+        // v2.32: posiciones restauradas saneadas.
+        check(PrefSanitize.clampOffset(120f) == 120f, "offset normal intacto");
+        check(PrefSanitize.clampOffset(Float.NaN) == 0f, "NaN a cero");
+        check(PrefSanitize.clampOffset(Float.POSITIVE_INFINITY) == 0f,
+                "infinito a cero");
+        check(PrefSanitize.clampOffset(99999f) == PrefSanitize.MAX_OFFSET_PX,
+                "enorme acotado");
+        check(PrefSanitize.clampOffset(-99999f) == -PrefSanitize.MAX_OFFSET_PX,
+                "enorme negativo acotado");
         System.out.println("PresentationModeTest OK");
     }
 }

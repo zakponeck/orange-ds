@@ -1659,10 +1659,13 @@ public class EmulatorActivity extends Activity {
 
     private float storedTranslation(String kind, String key, String axis) {
         String pref = ctrlPrefix() + kind + "_" + key + "_" + axis;
-        if (prefs.contains(pref)) return prefs.getFloat(pref, 0f);
+        // v2.32: saneado (NaN/enorme de un respaldo dejaba el control fuera).
+        if (prefs.contains(pref))
+            return PrefSanitize.clampOffset(prefs.getFloat(pref, 0f));
         // Migración: posiciones de grupo guardadas hasta v2.7.
         if (ctrlProfile == 1 && kind.equals("g"))
-            return prefs.getFloat("ctrl_" + orientKey() + "_" + key + "_" + axis, 0f);
+            return PrefSanitize.clampOffset(prefs.getFloat(
+                    "ctrl_" + orientKey() + "_" + key + "_" + axis, 0f));
         return 0f;
     }
 
@@ -2509,6 +2512,9 @@ public class EmulatorActivity extends Activity {
             }
             if (!(screenScale[i] >= 0.4f)) screenScale[i] = 1f;
             if (screenScale[i] > 4f) screenScale[i] = 4f;
+            // v2.32: una pantalla con desplazamiento corrupto volvía sola.
+            screenOffX[i] = PrefSanitize.clampOffset(screenOffX[i]);
+            screenOffY[i] = PrefSanitize.clampOffset(screenOffY[i]);
         }
         if (!v23) saveScreenLayout();
     }
@@ -4542,11 +4548,14 @@ public class EmulatorActivity extends Activity {
         toast("Consultando tu NAT por STUN (2 servidores públicos)…");
         new Thread(() -> {
             String result = NetDiag.run();
-            runOnUiThread(() -> new AlertDialog.Builder(this)
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                new AlertDialog.Builder(this)
                     .setTitle("🩺 Diagnóstico online")
                     .setMessage(result)
                     .setPositiveButton("Entendido", null)
-                    .show());
+                    .show();
+            });
         }, "net-diag").start();
     }
 
